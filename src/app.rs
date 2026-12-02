@@ -1542,21 +1542,35 @@ impl AppState {
         self.start_anim();
     }
 
-    /// Wheel scrolling moved 1:1 with the pointer.
-    ///
-    /// An eased follow was measured at ~350 ms to settle: the last 10 DIP
-    /// alone took 200 ms of imperceptible creep, so a fast wheel read as the
-    /// list stopping and then jumping again per notch. Nothing is queued here
-    /// — the next painted frame is already at the new offset, which is what
-    /// "follows the hand" means. Sub-DIP deltas are kept, not rounded, so a
-    /// precision touchpad's small deltas accumulate into real motion instead
-    /// of collapsing to zero and then jumping a whole notch at once.
-    fn scroll_by(&mut self, delta: f32) {
+    /// A classic mouse reports exact multiples of `WHEEL_DELTA` (120) per
+    /// message; precision touchpads stream arbitrary fractions of it. The
+    /// multiples glide, the fractions follow the finger — see [`Self::scroll_by`].
+    fn delta_is_notch(delta: i32) -> bool {
+        delta != 0 && delta % 120 == 0
+    }
+
+    /// Wheel scrolling splits by input device, because the two speak in
+    /// different units:
+    /// * A precision touchpad (and free-spin wheels) streams many small
+    ///   deltas. Those must follow 1:1 — any easing shows up as the list
+    ///   trailing the finger. Sub-DIP deltas are kept, not rounded, so the
+    ///   small per-message movements accumulate instead of collapsing to
+    ///   zero and then jumping a whole notch at once.
+    /// * A classic mouse notch arrives as ±WHEEL_DELTA (120). Snapping one
+    ///   notch per frame read as a jump; the notch instead accumulates into
+    ///   `scroll_target` and the animation clock glides there, so spinning
+    ///   fast builds one long smooth motion — the browser behaviour.
+    fn scroll_by(&mut self, delta: f32, smooth: bool) {
         let max = self.max_scroll() as f32;
-        let v = (self.scroll_frac + delta).clamp(0.0, max);
-        self.scroll_frac = v;
-        self.scroll_target = v;
-        self.scroll = v.round() as i32;
+        if smooth {
+            let v = (self.scroll_frac + delta).clamp(0.0, max);
+            self.scroll_frac = v;
+            self.scroll_target = v;
+            self.scroll = v.round() as i32;
+        } else {
+            self.scroll_target = (self.scroll_target + delta).clamp(0.0, max);
+            self.start_anim();
+        }
     }
 
     /// Retarget the selection pill; called whenever the active row changes.
@@ -3513,7 +3527,9 @@ impl AppState {
             } else {
                 let per_px = self.scroll_max as f32 / (track.bottom - track.top).max(1.0);
                 let page = (thumb.bottom - thumb.top) * 0.8 * per_px;
-                self.scroll_by(if y < thumb.top { -page } else { page });
+                // A track click pages, and glides there like the wheel does —
+                // the page-sized leap should not teleport.
+                self.scroll_by(if y < thumb.top { -page } else { page }, false);
                 self.invalidate();
             }
             unsafe {
@@ -3836,6 +3852,10 @@ impl AppState {
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                // A classic mouse notch is an exact ±WHEEL_DELTA multiple;
+                // touchpads stream arbitrary fractions of it. Multiples glide
+                // to an accumulated target, fractions follow the finger.
+                let smooth = !Self::delta_is_notch(delta);
                 // Over the sidebar the wheel scrolls the category list, not the
                 // page behind it. The lparam of a wheel message is in screen
                 // coordinates, hence the conversion.
@@ -3851,16 +3871,20 @@ impl AppState {
                 if over_nav && self.nav_scroll_max > 0.0 {
                     let step = (delta as f32 / 120.0) * NAV_WHEEL_STEP;
                     let v = (self.nav_scroll_target - step).clamp(0.0, self.nav_scroll_max);
-                    // Same contract as the content list: follow immediately.
                     self.nav_scroll_target = v;
-                    self.nav_scroll = v;
+                    if smooth {
+                        // Same contract as the content list: follow immediately.
+                        self.nav_scroll = v;
+                    } else {
+                        self.start_anim();
+                    }
                     self.paint_now();
                     return Some(LRESULT(0));
                 }
                 // `delta / 3` is kept as a float and never rounded: rounding a
                 // small touchpad notch to whole DIPs threw away the movements
                 // that make the list track the finger.
-                self.scroll_by(-(delta as f32) / 3.0);
+                self.scroll_by(-(delta as f32) / 3.0, smooth);
                 // Cards are only given a logo when they come into view: the
                 // initial pass covers the first screen, scrolling pulls the
                 // next batch without ever firing 850 requests at once.
@@ -4961,5 +4985,19 @@ mod tests {
             let clamped = (target as f32).clamp(0.0, max as f32);
             assert!((0.0..=max as f32).contains(&clamped));
         }
+    }
+
+    #[test]
+    fn mouse_notches_glide_but_touchpad_deltas_follow() {
+        // Classic mice send exact ±120 multiples; precision touchpads stream
+        // arbitrary fractions. Getting this backwards makes the touchpad lag
+        // or the mouse jump a notch per frame.
+        for notch in [120, -120, 240, -240] {
+            assert!(AppState::delta_is_notch(notch));
+        }
+        for smooth in [1, -53, 17, 119, -119, 121] {
+            assert!(!AppState::delta_is_notch(smooth));
+        }
+        assert!(!AppState::delta_is_notch(0));
     }
 }

@@ -31,6 +31,7 @@ use crate::installed::{Installed, InstalledApp, Inventory};
 use crate::library;
 use crate::model::{App, ClassGroup, Detail, html_to_text};
 use crate::net;
+use crate::persist;
 use crate::selfupdate;
 use crate::settings_ui;
 use crate::source;
@@ -299,6 +300,8 @@ pub const HIT_SET_SELF_GET: u8 = 42;
 pub const HIT_TOP_DL: u8 = 43;
 pub const HIT_TOP_UPDATES: u8 = 44;
 pub const HIT_SET_GEAR: u8 = 45;
+/// Retry the initial catalog fetch from the failure empty-state card.
+pub const HIT_RETRY_CATALOG: u8 = 46;
 
 pub enum Payload {
     /// (result, epoch) — a settings change re-aggregates the catalog, so an
@@ -459,6 +462,10 @@ pub struct AppState {
     pub detail_index: usize,
     pub detail_extra: Option<Detail>,
     pub scroll: i32,
+    /// Scroll offset to restore when returning to a page. Leaving a list to
+    /// open a detail used to snap it back to the top, forcing a long re-scroll
+    /// to find the row you were reading.
+    saved_scroll: [i32; 6],
     /// Fractional position and wheel target. The wheel only sets `scroll_target`;
     /// the animation clock walks `scroll_frac` there so lists glide instead of
     /// jumping a whole notch per event. Direct resets go through `set_scroll`.
@@ -468,6 +475,10 @@ pub struct AppState {
     pub hover: Option<(u8, usize)>,
     /// Opacity of that hover tint, eased toward 1 while the pointer stays.
     pub hover_anim: Motion,
+    /// When the pointer entered the current hit target; tooltips wait ~500 ms
+    /// so they do not flash while the cursor merely crosses a button.
+    hover_since: Instant,
+    tooltip_text: Option<String>,
     /// Staggered entry of the cards on a newly opened page (0 → 1).
     pub entry_anim: Motion,
     /// Y of the sliding sidebar selection pill, plus its spring velocity.
@@ -505,6 +516,9 @@ pub struct AppState {
     status_prev: String,
     status_anim: Motion,
     pub loading: bool,
+    /// Why the last catalog/search load failed, shown in the empty state with
+    /// a retry button instead of the misleading "no apps found" copy.
+    pub load_error: Option<String>,
     pub updates: Vec<UpdateItem>,
     /// Catalog snapshot from the last full check, used for instant local
     /// re-scans after the user installs an update.
@@ -678,10 +692,13 @@ impl AppState {
             detail_index: 0,
             detail_extra: None,
             scroll: 0,
+            saved_scroll: [0; 6],
             scroll_frac: 0.0,
             scroll_target: 0.0,
             hover: None,
             hover_anim: Motion::new(0.0),
+            hover_since: Instant::now(),
+            tooltip_text: None,
             entry_anim: Motion::new(1.0),
             nav_pill: Motion::new(0.0),
             nav_pill_v: 0.0,
@@ -703,6 +720,7 @@ impl AppState {
             status_prev: String::new(),
             status_anim: Motion::new(1.0),
             loading: true,
+            load_error: None,
             updates: cache.items.clone(),
             update_catalog: cache.catalog.clone(),
             update_checking: false,
@@ -741,6 +759,22 @@ impl AppState {
             checking_update: false,
         };
         downloads::set_max_concurrent(state.settings.concurrency());
+        // Restore where the user left the list: source chip, active tab and
+        // scroll. Applied to the cached catalog if one exists; a fresh catalog
+        // arriving later clamps the offset to the real content height.
+        let view = persist::load_view();
+        state.source_filter = view
+            .source_filter
+            .filter(|f| state.sources.contains(f) || state.catalog_all.is_empty());
+        state.active_nav = view.active_nav.min(state.nav.len().saturating_sub(1));
+        for (i, v) in view
+            .scroll
+            .iter()
+            .take(state.saved_scroll.len())
+            .enumerate()
+        {
+            state.saved_scroll[i] = *v;
+        }
         state.apply_theme();
         // Place the selection pill before the first paint; it only slides on
         // later selections (starting at 0 would make it fly in on launch).
@@ -850,7 +884,7 @@ impl AppState {
         self.loading = false;
         self.set_scroll(0);
         self.status = if n == 0 {
-            format!("本地目录没有「{}」  ·  按回车联网搜索", kw)
+            format!("本地目录没有「{}」  ·  回车联网搜索  ·  Esc 清空", kw)
         } else {
             format!("本地匹配 {} 个  ·  按回车联网搜索更多", n)
         };
@@ -1239,7 +1273,11 @@ impl AppState {
     }
 
     pub(crate) fn set_source_filter(&mut self, filter: Option<String>) {
+        let changed = self.source_filter != filter;
         self.source_filter = filter;
+        if changed {
+            self.save_view();
+        }
         self.apply_source_filter();
         self.set_scroll(0);
         self.status = match &self.source_filter {
@@ -1398,6 +1436,51 @@ impl AppState {
         self.scroll_target = v as f32;
     }
 
+    fn mode_slot(m: Mode) -> usize {
+        match m {
+            Mode::Browse => 0,
+            Mode::Detail => 1,
+            Mode::Updates => 2,
+            Mode::Downloads => 3,
+            Mode::Library => 4,
+            Mode::Settings => 5,
+        }
+    }
+
+    /// Leave the current page, remembering where it was scrolled to. The
+    /// caller still resets the scroll to zero for the incoming page.
+    fn leave_page(&mut self) {
+        self.saved_scroll[Self::mode_slot(self.mode)] = self.scroll;
+    }
+
+    /// Return to `mode` at the offset the user last saw, clamped to the new
+    /// content height (the list may have changed while the page was away).
+    fn return_to(&mut self, mode: Mode) {
+        let saved = self.saved_scroll[Self::mode_slot(mode)];
+        self.mode = mode;
+        let max = self.max_scroll();
+        self.set_scroll(saved.clamp(0, max));
+    }
+
+    /// Back/Esc from a detail or utility page: keep where that page was and
+    /// land back on the list at the row the user came from.
+    fn back_to_browse(&mut self) {
+        if self.mode == Mode::Detail {
+            self.leave_page();
+        }
+        self.return_to(Mode::Browse);
+    }
+
+    /// The current scroll belongs to the page being left; record it first.
+    fn save_view(&mut self) {
+        self.leave_page();
+        persist::save_view(&persist::ViewState {
+            source_filter: self.source_filter.clone(),
+            active_nav: self.active_nav,
+            scroll: self.saved_scroll.to_vec(),
+        });
+    }
+
     /// Painting offset in DIPs. This is the eased, sub-pixel value, and hit
     /// testing reads the same number, so a click always lands on the card
     /// that is actually under the pointer.
@@ -1535,6 +1618,7 @@ impl AppState {
         }
         let item = self.nav[idx].clone();
         self.active_nav = idx;
+        self.save_view();
         self.move_pill();
         self.reveal_nav(idx);
         self.focus_search = false;
@@ -1590,6 +1674,7 @@ impl AppState {
     /// user was browsing instead of jumping back to the top.
     pub(crate) fn open_updates(&mut self) {
         self.focus_search = false;
+        self.leave_page();
         self.mode = Mode::Updates;
         self.set_scroll(0);
         self.bump_page();
@@ -1598,6 +1683,7 @@ impl AppState {
 
     pub(crate) fn open_downloads(&mut self) {
         self.focus_search = false;
+        self.leave_page();
         self.mode = Mode::Downloads;
         self.set_scroll(0);
         self.bump_page();
@@ -1611,6 +1697,7 @@ impl AppState {
 
     pub(crate) fn open_settings(&mut self) {
         self.focus_search = false;
+        self.leave_page();
         self.mode = Mode::Settings;
         self.set_scroll(0);
         self.field = None;
@@ -1624,6 +1711,7 @@ impl AppState {
         // The remote answer replaces the local preview; typing again starts a
         // fresh preview rather than mixing the two lists.
         self.search_preview = false;
+        self.load_error = None;
         let kw = self.search_text().trim().to_string();
         if kw.is_empty() {
             self.select_nav(0);
@@ -1664,6 +1752,7 @@ impl AppState {
         }
         self.detail_epoch += 1;
         let epoch = self.detail_epoch;
+        self.leave_page();
         self.mode = Mode::Detail;
         self.detail_index = idx;
         self.detail_extra = None;
@@ -2212,6 +2301,31 @@ impl AppState {
             self.hover == Some((HIT_DL_NAV, 0)),
             false,
         );
+        // Tooltip last so it sits above every page element. Positioned from
+        // the live cursor, pinned inside the window so it never spills out.
+        if let Some(tip) = self.tooltip_text.clone() {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(self.hwnd, &mut pt);
+            }
+            let s = self.gfx.scale.max(0.5);
+            let mx = pt.x as f32 / s;
+            let my = pt.y as f32 / s;
+            let tw = (self.gfx.measure_width(&tip, 11, false) + 20.0).min(w - 24.0);
+            let x = (mx + 14.0).min(w - tw - 8.0).max(8.0);
+            let y = (my + 18.0).min(h - STATUS_H - 34.0).max(8.0);
+            let box_r = gfx::rect(x, y, x + tw, y + 26.0);
+            self.gfx.round(box_r, 7.0, p.status.mix(p.panel, 0.92));
+            self.gfx.outline(box_r, 7.0, p.border, 0.9);
+            self.gfx.text(
+                &tip,
+                gfx::rect(x + 10.0, y + 5.0, x + tw - 10.0, y + 23.0),
+                11,
+                false,
+                p.text,
+            );
+        }
         // Present also recovers from a lost D2D device.
         self.gfx.present();
     }
@@ -2281,7 +2395,8 @@ impl AppState {
             // Placeholder only while unfocused; a focused empty field shows a
             // real caret at the left edge instead of "placeholder + caret".
             if !self.focus_search {
-                self.gfx.text("搜索店内应用", text_r, 13, false, p.sub);
+                self.gfx
+                    .text("搜索店内应用  ·  Ctrl+F", text_r, 13, false, p.sub);
             }
         } else {
             if self.search_select_all {
@@ -2498,6 +2613,15 @@ impl AppState {
         );
     }
 
+    fn retry_catalog_rect(card: D2D_RECT_F) -> D2D_RECT_F {
+        gfx::rect(
+            card.left + 28.0,
+            card.top + 110.0,
+            card.left + 116.0,
+            card.top + 146.0,
+        )
+    }
+
     fn render_browse(&mut self, w: f32, h: f32) {
         let p = self.gfx.pal;
         let title = if self.loading {
@@ -2647,6 +2771,37 @@ impl AppState {
         self.gfx
             .push_clip(gfx::rect(NAV_W, LIST_TOP, w, h - STATUS_H));
 
+        // Cold start with no cache: paint a few skeleton cards so the window
+        // reads as "loading" instead of an empty store. The shimmer follows
+        // the same 500 ms timer as the caret, so it animates without a busy
+        // loop of its own.
+        if self.loading && self.apps.is_empty() {
+            let phase = if self.caret_on { 0.62 } else { 0.45 };
+            for i in 0..6 {
+                let Some(c) = self.card_rect(i) else {
+                    break;
+                };
+                let r = gfx::rect(c.0, c.1, c.2, c.3);
+                self.gfx
+                    .round(r, 16.0, p.card.mix(p.accent_soft, phase * 0.5));
+                let icon = gfx::rect(c.0 + 16.0, c.1 + 16.0, c.0 + 80.0, c.1 + 80.0);
+                self.gfx.round(icon, 14.0, p.accent_soft.mix(p.border, 0.4));
+                // Two grey bars stand in for the title / meta lines.
+                self.gfx.round(
+                    gfx::rect(c.0 + 92.0, c.1 + 22.0, c.2 - 20.0, c.1 + 40.0),
+                    8.0,
+                    p.accent_soft.mix(p.border, 0.3),
+                );
+                self.gfx.round(
+                    gfx::rect(c.0 + 92.0, c.1 + 50.0, c.2 - 72.0, c.1 + 64.0),
+                    7.0,
+                    p.accent_soft.mix(p.border, 0.55),
+                );
+            }
+            self.gfx.pop_clip();
+            return;
+        }
+
         for (i, a) in self.apps.iter().enumerate().take(hi).skip(lo) {
             let Some(card) = self.card_rect(i) else {
                 continue;
@@ -2749,7 +2904,14 @@ impl AppState {
                     DlState::Queued => "等待下载…".into(),
                     DlState::Paused => format!("{}  ·  已暂停，点击继续", pct),
                     DlState::Done => "已下载  ·  点击安装".into(),
-                    DlState::Failed => "下载失败，可重试".into(),
+                    DlState::Failed => self
+                        .apps
+                        .get(i)
+                        .and_then(|a| self.task_for(&a.name))
+                        .and_then(|t| t.error.as_deref())
+                        .filter(|e| !e.is_empty())
+                        .map(|e| format!("失败：{}", e))
+                        .unwrap_or_else(|| "下载失败，可重试".into()),
                     DlState::Canceled => "已取消，可重试".into(),
                 };
                 self.gfx.text(
@@ -2796,17 +2958,26 @@ impl AppState {
                 .is_none()
                 .then(|| local_states.get(i).and_then(|x| x.as_ref()))
                 .flatten();
-            let label = match task.map(|t| t.0) {
-                Some(DlState::Downloading | DlState::Queued) => "暂停",
-                Some(DlState::Paused) => "继续",
-                Some(DlState::Done) => "安装",
-                Some(DlState::Failed | DlState::Canceled) => "重试",
-                None => match local {
-                    Some(info) if info.outdated => "更新",
-                    Some(info) if info.launch.is_some() => "打开",
-                    Some(_) => "已安装",
-                    None => "获取",
-                },
+            let busy = self
+                .apps
+                .get(i)
+                .and_then(|a| self.task_for(&a.name))
+                .is_some_and(|t| t.installing);
+            let label = if busy {
+                "安装中…"
+            } else {
+                match task.map(|t| t.0) {
+                    Some(DlState::Downloading | DlState::Queued) => "暂停",
+                    Some(DlState::Paused) => "继续",
+                    Some(DlState::Done) => "安装",
+                    Some(DlState::Failed | DlState::Canceled) => "重试",
+                    None => match local {
+                        Some(info) if info.outdated => "更新",
+                        Some(info) if info.launch.is_some() => "打开",
+                        Some(_) => "已安装",
+                        None => "获取",
+                    },
+                }
             };
             draw_button(
                 &mut self.gfx,
@@ -2815,21 +2986,26 @@ impl AppState {
                 label,
                 local.is_none_or(|x| x.outdated),
                 self.hover == Some((HIT_INSTALL, i)),
-                false,
+                busy,
             );
         }
         self.gfx.pop_clip();
         if self.apps.is_empty() && !self.loading {
+            let failed = self.load_error.is_some();
             let card = gfx::rect(
                 NAV_W + PAD,
                 TOP_H + HERO_H + 40.0,
                 w - PAD,
-                TOP_H + HERO_H + 168.0,
+                TOP_H + HERO_H + if failed { 212.0 } else { 168.0 },
             );
             self.gfx.round(card, 16.0, p.accent_soft);
             self.gfx.outline(card, 16.0, p.border, 0.8);
             self.gfx.text(
-                "没有找到应用",
+                if failed {
+                    "加载失败"
+                } else {
+                    "没有找到应用"
+                },
                 gfx::rect(
                     card.left + 28.0,
                     card.top + 24.0,
@@ -2840,8 +3016,13 @@ impl AppState {
                 true,
                 p.text,
             );
+            let note = if let Some(e) = &self.load_error {
+                format!("{}  ·  检查网络后重试", e)
+            } else {
+                "换个关键词试试，或从左侧选择一个分类".to_string()
+            };
             self.gfx.text(
-                "换个关键词试试，或从左侧选择一个分类",
+                &note,
                 gfx::rect(
                     card.left + 28.0,
                     card.top + 64.0,
@@ -2852,6 +3033,18 @@ impl AppState {
                 false,
                 p.sub,
             );
+            if failed {
+                let r = Self::retry_catalog_rect(card);
+                draw_button(
+                    &mut self.gfx,
+                    p,
+                    r,
+                    "重试",
+                    true,
+                    self.hover == Some((HIT_RETRY_CATALOG, 0)),
+                    false,
+                );
+            }
         }
     }
 
@@ -3112,7 +3305,7 @@ impl AppState {
     // Hit testing: one source of truth for hover and click.
     // -----------------------------------------------------------------------
 
-    fn hit_test(&self, x: f32, y: f32) -> Option<(u8, usize)> {
+    pub(crate) fn hit_test(&self, x: f32, y: f32) -> Option<(u8, usize)> {
         let w = self.width as f32;
         let h = self.height as f32;
         if y < TOP_H {
@@ -3177,6 +3370,17 @@ impl AppState {
             Mode::Library => library::hit_targets(self, x, y),
             Mode::Settings => settings_ui::hit_targets(self, x, y),
             Mode::Browse => {
+                if self.load_error.is_some() && self.apps.is_empty() {
+                    let card = gfx::rect(
+                        NAV_W + PAD,
+                        TOP_H + HERO_H + 40.0,
+                        w - PAD,
+                        TOP_H + HERO_H + 212.0,
+                    );
+                    if in_rect(x, y, Self::retry_catalog_rect(card)) {
+                        return Some((HIT_RETRY_CATALOG, 0));
+                    }
+                }
                 if in_rect(x, y, Self::hero_dl_rect(w)) {
                     return Some((HIT_DL_NAV, 0));
                 }
@@ -3248,6 +3452,12 @@ impl AppState {
         } else {
             self.blur_search();
         }
+        self.dispatch(target);
+    }
+
+    /// Apply a hit target. Shared with the right-click menu so a menu command
+    /// follows exactly the same code path as the matching left click.
+    pub(crate) fn dispatch(&mut self, target: Option<(u8, usize)>) {
         match target {
             Some((HIT_SEARCH_BTN, 0)) => self.do_search(),
             Some((HIT_NAV, i)) => {
@@ -3259,9 +3469,15 @@ impl AppState {
                 }
             }
             Some((HIT_BACK, 0)) => {
-                self.mode = Mode::Browse;
-                self.set_scroll(0);
+                self.back_to_browse();
                 self.invalidate();
+            }
+            Some((HIT_RETRY_CATALOG, 0)) => {
+                self.loading = true;
+                self.load_error = None;
+                self.status = "正在重新连接应用目录…".into();
+                self.invalidate();
+                start_load(self.hwnd_usize());
             }
             Some((HIT_SOURCE, i)) => {
                 let next = if i == 0 {
@@ -3319,8 +3535,10 @@ impl AppState {
             }
             WM_ERASEBKGND => Some(LRESULT(1)),
             WM_SETCURSOR => {
-                // Show an I-beam over the input field. Without this the arrow
-                // never changes and the field does not feel typeable.
+                // The cursor must match what a click will do: I-beam on text
+                // fields, hand on anything clickable, arrow on dead space.
+                // Deriving it from `hit_test` (the same source hover and clicks
+                // use) keeps the three from drifting apart.
                 if (lparam.0 as u32 & 0xFFFF) == HTCLIENT {
                     let mut pt = POINT::default();
                     unsafe {
@@ -3329,15 +3547,12 @@ impl AppState {
                     }
                     let s = self.gfx.scale.max(0.5);
                     let (px, py) = (pt.x as f32 / s, pt.y as f32 / s);
-                    let over = if self.mode == Mode::Settings {
-                        matches!(
-                            settings_ui::hit_targets(self, px, py),
-                            Some((HIT_SET_FIELD, _))
-                        )
-                    } else {
-                        in_rect(px, py, self.search_box_rect())
+                    let target = self.hit_test(px, py);
+                    let id = match target {
+                        Some((HIT_SEARCH_BOX, _)) | Some((HIT_SET_FIELD, _)) => IDC_IBEAM,
+                        Some(_) => IDC_HAND,
+                        None => IDC_ARROW,
                     };
-                    let id = if over { IDC_IBEAM } else { IDC_ARROW };
                     unsafe {
                         if let Ok(c) = LoadCursorW(None, id) {
                             SetCursor(Some(c));
@@ -3357,6 +3572,15 @@ impl AppState {
                 }
                 self.sample_speeds();
                 self.housekeeping();
+                // Tooltips appear only after the pointer has settled on a
+                // control, so crossing a button does not flash text.
+                if self.hover_since.elapsed() >= Duration::from_millis(550) {
+                    let tip = crate::contextmenu::tooltip(self, self.hover);
+                    if tip != self.tooltip_text {
+                        self.tooltip_text = tip;
+                        self.invalidate();
+                    }
+                }
                 // Avoid repainting every other page twice a second.
                 if self.mode == Mode::Downloads || self.focus_search {
                     self.invalidate();
@@ -3456,6 +3680,13 @@ impl AppState {
                 self.hit(x, y);
                 Some(LRESULT(0))
             }
+            WM_RBUTTONDOWN => {
+                let s = self.gfx.scale.max(0.5);
+                let x = ((lparam.0 as u32) & 0xFFFF) as i16 as f32 / s;
+                let y = (((lparam.0 as u32) >> 16) & 0xFFFF) as i16 as f32 / s;
+                crate::contextmenu::show(self, x, y);
+                Some(LRESULT(0))
+            }
             WM_MOUSEMOVE => {
                 let s = self.gfx.scale.max(0.5);
                 let x = ((lparam.0 as u32) & 0xFFFF) as i16 as f32 / s;
@@ -3463,6 +3694,8 @@ impl AppState {
                 let hover = self.hit_test(x, y);
                 if hover != self.hover {
                     self.hover = hover;
+                    self.hover_since = Instant::now();
+                    self.tooltip_text = None;
                     // A newly hovered control fades its tint in from zero; the
                     // previous one disappears instantly, which reads as the
                     // highlight moving with the pointer.
@@ -3607,7 +3840,7 @@ impl AppState {
                     // custom source the user is no longer looking at.
                     self.field = None;
                     self.high_surrogate = None;
-                    self.mode = Mode::Browse;
+                    self.back_to_browse();
                     if self
                         .nav
                         .get(self.active_nav)
@@ -3615,7 +3848,6 @@ impl AppState {
                     {
                         self.active_nav = 0;
                     }
-                    self.set_scroll(0);
                     self.blur_search();
                     // Utility pages enter with a slide; leaving via the
                     // keyboard should not be the one path that snaps.
@@ -3680,6 +3912,7 @@ impl AppState {
                     apps.len()
                 ));
                 let n = apps.len();
+                self.load_error = None;
                 self.token = token;
                 self.load_nav(&classes);
                 // The catalog already probed and repaired every third-party
@@ -3729,8 +3962,14 @@ impl AppState {
                 self.loading = false;
                 // With a cached catalog on screen a refresh failure is a
                 // footnote, not a dead store: keep the rows, say what happened.
+                // With no rows at all, the empty state offers a retry button.
+                self.load_error = if self.catalog_all.is_empty() {
+                    Some(e.clone())
+                } else {
+                    None
+                };
                 self.status = if self.catalog_all.is_empty() {
-                    format!("连接失败：{}（检查网络后重启）", e)
+                    format!("连接失败：{}（可在下方重试）", e)
                 } else {
                     format!("后台刷新失败（{}），正在显示本地缓存目录", e)
                 };
@@ -3741,12 +3980,18 @@ impl AppState {
             }
             (WM_APP_LIST, Payload::List(Ok((apps, title)), epoch)) => {
                 if epoch == self.list_epoch {
+                    self.load_error = None;
                     self.set_apps(apps, &title);
                 }
             }
             (WM_APP_LIST, Payload::List(Err(e), epoch)) => {
                 if epoch == self.list_epoch {
                     self.loading = false;
+                    // Never leave the previous search's rows on screen: a
+                    // failed query showing results reads as "search worked".
+                    self.apps.clear();
+                    self.card_texts.clear();
+                    self.load_error = Some(e.clone());
                     self.status = format!("加载失败：{}", e);
                     self.invalidate();
                 }
@@ -4065,6 +4310,7 @@ pub unsafe extern "system" fn wndproc(
                 maximized: wp.showCmd as i32 == SW_SHOWMAXIMIZED.0,
             });
         }
+        st.save_view();
         let _ = Box::from_raw(ptr as *mut AppState);
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         PostQuitMessage(0);

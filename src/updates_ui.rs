@@ -524,12 +524,21 @@ impl AppState {
     /// now sees the newly written uninstall keys, so the app disappears from
     /// the update list instead of being offered again.
     pub(crate) fn on_install_done(&mut self) {
+        self.finish_installs();
         let changed = self.refresh_updates_local();
         self.status = if changed {
             "安装完成  ·  已刷新本机已安装软件".to_string()
         } else {
             "安装程序已退出  ·  已刷新本机已安装软件".to_string()
         };
+        crate::toast::notify(
+            if changed {
+                "安装完成"
+            } else {
+                "安装程序已退出"
+            },
+            "已刷新本机已安装软件与更新列表",
+        );
         // Plenty of installers hand the work to a helper and exit at once, so
         // the registry still holds the old version for a while (the Tencent
         // and Lenovo wizards both do this). Re-read it a bit later instead of
@@ -640,12 +649,26 @@ impl AppState {
                 self.save_update_cache();
                 self.queue_icons();
                 if !quiet || was_updates_page {
-                    self.status = format!("检查完成  ·  发现 {} 个可更新应用", self.updates.len());
+                    let n = self.updates.len();
+                    self.status = if n == 0 {
+                        "检查完成  ·  本机软件均为最新".to_string()
+                    } else {
+                        format!("检查完成  ·  发现 {} 个可更新应用", n)
+                    };
+                    // Only surface new results: a repeated background check
+                    // that finds the same list should not keep interrupting.
+                    if n > 0 {
+                        crate::toast::notify(
+                            "软件更新检查完成",
+                            &format!("发现 {} 个可更新应用，可在更新中心查看", n),
+                        );
+                    }
                 }
             }
             Err(e) => {
                 if !quiet || was_updates_page {
                     self.status = format!("更新检查失败：{}", e);
+                    crate::toast::notify("更新检查失败", &e);
                 }
             }
         }
@@ -855,14 +878,21 @@ impl AppState {
                 "尚未检查  ·  点击「检查更新」扫描本机已安装软件".to_string()
             }
         } else {
-            let hours = update::now().saturating_sub(self.update_checked_at) / 3600;
+            let ago = update::now().saturating_sub(self.update_checked_at);
+            let when = if ago < 60 {
+                "刚刚".to_string()
+            } else if ago < 3600 {
+                format!("{} 分钟前", ago / 60)
+            } else {
+                format!("{} 小时前", ago / 3600)
+            };
             if narrow {
-                format!("{} 个可更新  ·  {} 小时前检查", self.updates.len(), hours)
+                format!("{} 个可更新  ·  {}检查", self.updates.len(), when)
             } else {
                 format!(
-                    "{} 个可更新  ·  上次检查 {} 小时前  ·  仅本地比对",
+                    "{} 个可更新  ·  上次检查 {}  ·  仅本地比对",
                     self.updates.len(),
-                    hours
+                    when
                 )
             }
         };
@@ -960,12 +990,23 @@ impl AppState {
                 true,
                 p.text,
             );
-            self.gfx.text(
-                if viewing_ignored {
-                    "点「忽略」跳过的软件会列在这里，随时可以恢复更新提醒"
+            let empty_note = if viewing_ignored {
+                "点「忽略」跳过的软件会列在这里，随时可以恢复更新提醒".to_string()
+            } else if self.update_checked_at == 0 {
+                "检查更新会比对商店目录与本机已安装软件，全程在本地完成".to_string()
+            } else {
+                let ago = update::now().saturating_sub(self.update_checked_at);
+                let when = if ago < 60 {
+                    "刚刚".to_string()
+                } else if ago < 3600 {
+                    format!("{} 分钟前", ago / 60)
                 } else {
-                    "检查更新会比对商店目录与本机已安装软件，全程在本地完成"
-                },
+                    format!("{} 小时前", ago / 3600)
+                };
+                format!("{}检查完成 · 本机软件均为最新 · 全程在本地比对", when)
+            };
+            self.gfx.text(
+                &empty_note,
                 gfx::rect(
                     card.left + 28.0,
                     card.top + 64.0,
@@ -1024,7 +1065,7 @@ impl AppState {
                 true,
                 p.text,
             );
-            let version_line = if viewing_ignored {
+            let mut version_line = if viewing_ignored {
                 if u.latest.is_empty() {
                     "已忽略更新提示  ·  点「恢复」重新接收提醒".to_string()
                 } else {
@@ -1033,6 +1074,17 @@ impl AppState {
             } else {
                 format!("当前 {}   →   新版 {}", u.current, u.latest)
             };
+            // Show the real reason on the row itself. Previously the user only
+            // saw "重试" and had to hunt through the download centre to learn
+            // it was a 404 or a full disk.
+            if !viewing_ignored
+                && let Some(err) = self
+                    .task_for(&u.name)
+                    .and_then(|t| t.error.as_deref())
+                    .filter(|e| !e.is_empty())
+            {
+                version_line.push_str(&format!("  ·  失败：{}", err));
+            }
             self.gfx.text(
                 &version_line,
                 gfx::rect(r.left + 84.0, r.top + 42.0, text_right, r.top + 68.0),
@@ -1053,13 +1105,18 @@ impl AppState {
             } else {
                 // Reflect the shared task state (same task list as the cards
                 // and download centre) so a finished update offers "安装".
-                let task_state = self.task_for(&u.name).map(|t| t.state);
-                let (action, prominent) = match task_state {
-                    Some(DlState::Downloading | DlState::Queued) => ("暂停", false),
-                    Some(DlState::Paused) => ("继续", true),
-                    Some(DlState::Done) => ("安装", true),
-                    Some(DlState::Failed | DlState::Canceled) => ("重试", true),
-                    None => ("更新", true),
+                let task = self.task_for(&u.name);
+                let busy = task.is_some_and(|t| t.installing);
+                let (action, prominent) = if busy {
+                    ("安装中…", false)
+                } else {
+                    match task.map(|t| t.state) {
+                        Some(DlState::Downloading | DlState::Queued) => ("暂停", false),
+                        Some(DlState::Paused) => ("继续", true),
+                        Some(DlState::Done) => ("安装", true),
+                        Some(DlState::Failed | DlState::Canceled) => ("重试", true),
+                        None => ("更新", true),
+                    }
                 };
                 draw_button(
                     &mut self.gfx,
@@ -1077,7 +1134,7 @@ impl AppState {
                     action,
                     prominent,
                     self.hover == Some((HIT_ROW_UPDATE, i)),
-                    false,
+                    busy,
                 );
             }
         }

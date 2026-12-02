@@ -545,24 +545,48 @@ pub fn catalog(
     let total = jobs.len().max(1);
     progress(0, total);
 
+    // Fetch sources in parallel: a cold start used to wait for the slowest
+    // source *after* every faster one had already answered. Results are
+    // collected in `jobs` order so the merged list stays deterministic.
+    let results: Vec<Result<Vec<App>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .iter()
+            .map(|name| {
+                let settings = &settings;
+                scope.spawn(move || {
+                    if name == LENOVO {
+                        lenovo(token)
+                    } else if name == TENCENT {
+                        tencent()
+                    } else if name == GITHUB {
+                        github()
+                    } else {
+                        match settings.custom.iter().find(|c| &c.name == name) {
+                            Some(c) => custom(c),
+                            None => Err("配置已变更".into()),
+                        }
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let r = h
+                    .join()
+                    .unwrap_or_else(|_| Err(format!("{} 源线程异常", jobs[i])));
+                let done = i + 1;
+                progress(done, total);
+                r
+            })
+            .collect()
+    });
+
     let mut out: Vec<App> = Vec::new();
     let mut sources: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    let mut done = 0usize;
-
-    for name in &jobs {
-        let result = if name == LENOVO {
-            lenovo(token)
-        } else if name == TENCENT {
-            tencent()
-        } else if name == GITHUB {
-            github()
-        } else {
-            match settings.custom.iter().find(|c| &c.name == name) {
-                Some(c) => custom(c),
-                None => Err("配置已变更".into()),
-            }
-        };
+    for (name, result) in jobs.iter().zip(results) {
         match result {
             Ok(list) if !list.is_empty() => {
                 net::log(&format!("SOURCE {} apps={}", name, list.len()));
@@ -575,8 +599,6 @@ pub fn catalog(
                 warnings.push(format!("{} 源不可用：{}", name, e));
             }
         }
-        done += 1;
-        progress(done, total);
     }
 
     // Every row must have a link that answers before it reaches the UI: the

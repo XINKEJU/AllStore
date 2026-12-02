@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
     SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -140,6 +141,11 @@ pub struct DlTask {
     pub disk_speed: f64,
     pub path: Option<String>,
     pub error: Option<String>,
+    /// An installer has been launched and its exit is still being awaited.
+    /// The button shows "安装中…" and ignores further clicks: without this a
+    /// double click (or an UAC prompt that has not appeared yet) can start the
+    /// same installer twice.
+    pub installing: bool,
     pub cancel: Arc<AtomicBool>,
     /// A dead third-party link was already replaced by a Lenovo one; a second
     /// failure is final so we never loop between sources.
@@ -434,12 +440,15 @@ impl AppState {
     /// The install itself runs in a separate process; a successful return means
     /// it was *started*, and the normal UAC prompt may still be pending.
     pub fn install_task(&mut self, id: u64) {
-        let Some(t) = self.downloads.iter().find(|t| t.id == id) else {
+        let Some(t) = self.downloads.iter_mut().find(|t| t.id == id) else {
             return;
         };
-        if t.state != DlState::Done {
+        if t.state != DlState::Done || t.installing {
             return;
         }
+        // Mark busy before launching: a second click while the UAC prompt is
+        // still pending must not open a second installer.
+        t.installing = true;
         let (name, path) = (t.name.clone(), t.path.clone());
         let result = path
             .as_deref()
@@ -469,9 +478,22 @@ impl AppState {
                 });
                 format!("已启动 {} 的安装程序  ·  安装完成后会自动刷新列表", name)
             }
-            Err(e) => format!("无法启动 {} 的安装程序：{}", name, e),
+            Err(e) => {
+                if let Some(t) = self.downloads.iter_mut().find(|t| t.id == id) {
+                    t.installing = false;
+                }
+                format!("无法启动 {} 的安装程序：{}", name, e)
+            }
         };
         self.invalidate();
+    }
+
+    /// The awaited installer exited. Clear every busy flag: one waiter wakes
+    /// per launch, and leaving a stale flag would freeze that row's button.
+    pub fn finish_installs(&mut self) {
+        for t in &mut self.downloads {
+            t.installing = false;
+        }
     }
 
     /// Reuse an existing task instead of downloading the same app twice.
@@ -513,10 +535,48 @@ impl AppState {
             disk_speed: 0.0,
             path: None,
             error: None,
+            installing: false,
             cancel: Arc::new(AtomicBool::new(false)),
             failover: false,
         });
         id
+    }
+
+    /// Bytes free on the volume that holds the temporary `.part` files.
+    /// `None` when the query fails, in which case the transfer proceeds and a
+    /// real write error reports the problem.
+    fn free_space(dir: &str) -> Option<u64> {
+        let wide = HSTRING::from(dir);
+        let mut free = 0u64;
+        let mut total = 0u64;
+        let mut free_total = 0u64;
+        unsafe {
+            GetDiskFreeSpaceExW(
+                &wide,
+                Some(&mut free),
+                Some(&mut total),
+                Some(&mut free_total),
+            )
+            .ok()?;
+        }
+        Some(free)
+    }
+
+    /// A full disk should fail before the first byte, not after a long wait
+    /// and a truncated `.part`. Keep the same 64 MB headroom the update path
+    /// uses so both flows behave the same.
+    pub(crate) fn disk_headroom_ok() -> Result<(), String> {
+        const HEADROOM: u64 = 64 * 1024 * 1024;
+        let dir = std::env::temp_dir().join("AllStore");
+        let _ = std::fs::create_dir_all(&dir);
+        match Self::free_space(&dir.to_string_lossy()) {
+            Some(free) if free < HEADROOM => Err(format!(
+                "磁盘空间不足（剩余 {}，至少需要 {}+）",
+                fmt_size(free),
+                fmt_size(HEADROOM)
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Queue a task and let the pump decide when it actually runs. Keeping
@@ -531,6 +591,11 @@ impl AppState {
         // Queued) would sit in the list forever waiting for someone to kick the
         // scheduler.
         if t.state == DlState::Downloading {
+            return;
+        }
+        if let Err(e) = Self::disk_headroom_ok() {
+            t.state = DlState::Failed;
+            t.error = Some(e);
             return;
         }
         let resume_from = updates_ui::partial_bytes(&t.name, &t.url);
@@ -759,6 +824,7 @@ impl AppState {
                 disk_speed: 0.0,
                 path,
                 error,
+                installing: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 failover: false,
             });
@@ -1559,14 +1625,15 @@ impl AppState {
                     );
                 }
                 DlState::Done => {
+                    let busy = t.installing;
                     draw_button(
                         &mut self.gfx,
                         p,
                         primary,
-                        "安装",
+                        if busy { "安装中…" } else { "安装" },
                         true,
                         self.hover == Some((HIT_DL_INSTALL, i)),
-                        false,
+                        busy,
                     );
                     draw_button(
                         &mut self.gfx,
@@ -1752,6 +1819,7 @@ mod tests {
             disk_speed: 0.0,
             path: None,
             error: None,
+            installing: false,
             cancel: Arc::new(AtomicBool::new(false)),
             failover: false,
         }

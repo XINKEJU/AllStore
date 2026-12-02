@@ -137,6 +137,48 @@ pub fn save_window(w: WindowPlacement) {
     }
 }
 
+/// Small view preferences that survive a restart: source chip, active tab and
+/// the scroll offset of each page. Kept apart from `sources.json` so a bad
+/// hand-edit of one file cannot reset the other.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ViewState {
+    #[serde(default)]
+    pub source_filter: Option<String>,
+    #[serde(default)]
+    pub active_nav: usize,
+    /// Indexed by `AppState::mode_slot`; 0 = browse, 1 = detail, etc.
+    #[serde(default)]
+    pub scroll: Vec<i32>,
+}
+
+fn view_path() -> Option<PathBuf> {
+    let base = std::env::var("LOCALAPPDATA").ok()?;
+    Some(PathBuf::from(base).join("AllStore").join("view.json"))
+}
+
+pub fn load_view() -> ViewState {
+    let Some(p) = view_path() else {
+        return ViewState::default();
+    };
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<ViewState>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_view(v: &ViewState) {
+    let Some(p) = view_path() else { return };
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(s) = serde_json::to_string(v) {
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, s).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

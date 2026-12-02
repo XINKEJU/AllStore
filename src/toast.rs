@@ -26,16 +26,18 @@ fn esc(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-pub fn download_done(name: &str, file: &str) {
+/// Show a two-line toast. Any failure (notably a portable copy with no AUMID
+/// shortcut) is logged and swallowed: notifications must never break a flow.
+pub fn notify(title: &str, body: &str) {
     let r = (|| -> windows::core::Result<()> {
         let xml = XmlDocument::new()?;
         xml.LoadXml(&HSTRING::from(format!(
             "<toast><visual><binding template='ToastGeneric'>\
-             <text>下载完成</text>\
-             <text>{} 已保存到下载文件夹（{}）</text>\
+             <text>{}</text>\
+             <text>{}</text>\
              </binding></visual></toast>",
-            esc(name),
-            esc(file)
+            esc(title),
+            esc(body)
         )))?;
         let toast = ToastNotification::CreateToastNotification(&xml)?;
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&toast)?;
@@ -44,6 +46,13 @@ pub fn download_done(name: &str, file: &str) {
     if let Err(e) = r {
         crate::net::log(&format!("TOAST err {}", e));
     }
+}
+
+pub fn download_done(name: &str, file: &str) {
+    notify(
+        "下载完成",
+        &format!("{} 已保存到下载文件夹（{}）", name, file),
+    );
 }
 
 #[cfg(test)]

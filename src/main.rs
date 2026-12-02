@@ -6,6 +6,7 @@
 mod app;
 mod badge;
 mod catcache;
+mod contextmenu;
 mod downloads;
 mod gfx;
 mod hash;

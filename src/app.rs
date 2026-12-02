@@ -55,6 +55,10 @@ pub const WM_APP_INSTALL_DONE: u32 = 0x8000 + 13;
 pub const WM_APP_SELFUPDATE: u32 = 0x8000 + 14;
 /// Local uninstall-key snapshot collected off the UI thread.
 pub const WM_APP_LOCAL_SCAN: u32 = 0x8000 + 15;
+/// Shell icons for the "我的软件" rows, extracted off the UI thread.
+pub const WM_APP_LIB_ICON: u32 = 0x8000 + 17;
+/// A freshly fetched Microsoft Store shelf, to append to the open catalog.
+pub const WM_APP_SHELF: u32 = 0x8000 + 18;
 /// One animation frame, posted by the compositor pacer thread.
 pub const WM_APP_FRAME: u32 = 0x8000 + 16;
 /// Single 500 ms clock for caret blink and speed-graph sampling.
@@ -340,6 +344,11 @@ pub enum Payload {
     /// A batch of logos already decoded on worker threads. `None` marks a
     /// fetch/decode failure: keep the placeholder and retry next launch.
     IconBatch(Vec<(String, Option<gfx::DecodedIcon>)>),
+    /// Shell icons for installed executables, keyed `lib:<path>`. `None` means
+    /// that row has no drawable icon and keeps its letter tile.
+    LibIcons(Vec<(String, Option<gfx::DecodedIcon>)>),
+    /// Store rows that arrived after the catalog was painted.
+    Shelf(Vec<App>),
     Detail(Result<Detail, String>, u64),
     /// Download links that answered 404/410 and must leave the catalog.
     /// A failed download with a replacement link found on another source.
@@ -910,6 +919,12 @@ pub struct AppState {
     /// requests can hit a flaky CDN or a proxy hiccup; giving up on the first
     /// error used to leave those cards as letter placeholders until restart.
     icon_retry: HashMap<String, (u8, Instant)>,
+    /// `lib:` keys already handed to a shell-icon worker this session, so a
+    /// repaint never spawns a second pass for the same row.
+    pub(crate) lib_icon_wanted: HashSet<String>,
+    /// Rows whose executable has no extractable icon; they keep the letter.
+    pub(crate) lib_icon_failed: HashSet<String>,
+    last_lib_icon_req: Instant,
     /// Decoded logos waiting for a GPU upload, drained a slice per frame.
     ///
     /// `CreateBitmap` costs about a millisecond per image, so uploading a
@@ -1108,6 +1123,9 @@ impl AppState {
             pending_icons: HashSet::new(),
             icon_failed: HashSet::new(),
             icon_retry: HashMap::new(),
+            lib_icon_wanted: HashSet::new(),
+            lib_icon_failed: HashSet::new(),
+            last_lib_icon_req: Instant::now(),
             icon_inbox: VecDeque::new(),
             last_icon_queue: Instant::now(),
             taskbar: unsafe {
@@ -1195,6 +1213,21 @@ impl AppState {
             // 推荐 — the click looked ignored. The local rows for that
             // category go up now and the worker fills in the rest.
             if i != 0 {
+                state.select_nav(i);
+            }
+        }
+        // Test hook: open a fixed page regardless of the remembered one, so a
+        // probe can reach a page without hunting sidebar coordinates. Accepts
+        // "library" or a sidebar label ("推荐", "影音图像", …).
+        if let Some(page) = std::env::var("ALLSTORE_START_PAGE")
+            .ok()
+            .filter(|p| !p.is_empty())
+        {
+            if page.eq_ignore_ascii_case("library") {
+                state.show_library();
+            } else if page.eq_ignore_ascii_case("settings") {
+                state.open_settings();
+            } else if let Some(i) = state.nav.iter().position(|n| n.label == page) {
                 state.select_nav(i);
             }
         }
@@ -1709,6 +1742,70 @@ impl AppState {
     /// `animate = false` replaces the rows of a page that is already on
     /// screen (the worker finishing a category the user is looking at), so the
     /// filled-in result arrives without replaying the entry animation.
+    /// Append a freshly fetched Microsoft Store shelf to the open catalog.
+    ///
+    /// The shelf is fetched outside the catalog job because a full sweep is
+    /// ~45 requests that each take seconds; holding the first real page for two
+    /// minutes to add rows nobody has scrolled to yet is the wrong trade. Rows
+    /// the catalog already carries are skipped (same product, another source)
+    /// and the scroll offset survives.
+    pub(crate) fn merge_store_shelf(&mut self, rows: Vec<App>) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut have: HashSet<String> = self
+            .update_catalog
+            .iter()
+            .map(|a| source::normalise(&a.name))
+            .collect();
+        let mut fresh: Vec<App> = Vec::new();
+        for a in rows {
+            if have.insert(source::normalise(&a.name)) {
+                fresh.push(a);
+            }
+        }
+        let added = fresh.len();
+        if added == 0 {
+            return;
+        }
+        net::log(&format!("SHELF merged={} total={}", added, self.home.len()));
+        // `update_catalog` feeds the update matcher, `home` feeds the pages.
+        self.update_catalog.extend(fresh.iter().cloned());
+        self.home.extend(fresh);
+        // A search result is a snapshot of the query: growing it underneath the
+        // user would look like the search changed its mind.
+        if self.mode != Mode::Browse || !self.search.is_empty() {
+            self.invalidate();
+            return;
+        }
+        let title = self.list_title.clone();
+        let rows: Vec<App> = if self.active_nav == 0 {
+            self.home.clone()
+        } else {
+            let cats = self
+                .nav
+                .get(self.active_nav)
+                .map(|n| n.cats.clone())
+                .unwrap_or_default();
+            self.home
+                .iter()
+                .filter(|a| {
+                    a.category
+                        .as_deref()
+                        .is_some_and(|c| cats.iter().any(|k| k == c))
+                })
+                .cloned()
+                .collect()
+        };
+        self.set_apps_opts(rows, &title, false);
+        self.status = format!(
+            "{}  ·  新增 {} 款微软商店应用  ·  共 {} 款",
+            title,
+            added,
+            self.apps.len()
+        );
+    }
+
     fn set_apps_opts(&mut self, apps: Vec<App>, title: &str, animate: bool) {
         // A refresh of the page already on screen must not yank the reader
         // back to the top: the catalog lands a second or two after launch, and
@@ -2061,6 +2158,81 @@ impl AppState {
         if any {
             self.invalidate();
         }
+    }
+
+    /// Ask the shell for the icons of the "我的软件" rows on screen.
+    ///
+    /// Extraction is a file read plus a resource lookup, so it runs on a worker
+    /// and the pixels come back through `icon_inbox`, which uploads them a
+    /// slice at a time. Only rows without a bitmap are requested, so a repaint
+    /// never re-asks for the same row and an executable with no icon keeps its
+    /// letter tile without costing another proposal per frame.
+    pub(crate) fn queue_library_icons(&mut self) {
+        if self.mode != Mode::Library
+            || self.last_lib_icon_req.elapsed() < Duration::from_millis(120)
+        {
+            return;
+        }
+        let cap = self.gfx.icon_cap_px();
+        let mut paths: Vec<String> = Vec::new();
+        let mut rows = 0usize;
+        let mut no_launch = 0usize;
+        for i in 0..self.lib_rows.len() {
+            if self.lib_row_rect(i).is_none() {
+                continue;
+            }
+            rows += 1;
+            let Some(p) = self.lib_rows[i].icon.as_ref() else {
+                no_launch += 1;
+                continue;
+            };
+            let path = p.to_string_lossy().to_string();
+            let key = lib_icon_key(&path);
+            if self.gfx.icons.contains_key(&key)
+                || self.lib_icon_failed.contains(&key)
+                || !self.lib_icon_wanted.insert(key)
+            {
+                continue;
+            }
+            paths.push(path);
+            // One screenful: a deeper batch would keep the worker busy with
+            // rows the user has already scrolled past.
+            if paths.len() >= 48 {
+                break;
+            }
+        }
+        if paths.is_empty() {
+            if self.icon_probe && rows > 0 {
+                net::log(&format!(
+                    "LIBQ rows={} no_launch={} queued=0 failed={}",
+                    rows,
+                    no_launch,
+                    self.lib_icon_failed.len()
+                ));
+            }
+            return;
+        }
+        if self.icon_probe {
+            net::log(&format!(
+                "LIBQ rows={} no_launch={} queued={} failed={}",
+                rows,
+                no_launch,
+                paths.len(),
+                self.lib_icon_failed.len()
+            ));
+        }
+        self.last_lib_icon_req = Instant::now();
+        let h = self.hwnd_usize();
+        std::thread::spawn(move || {
+            let batch: Vec<(String, Option<gfx::DecodedIcon>)> = paths
+                .into_iter()
+                .map(|path| {
+                    let px = crate::fileicons::extract(&path, cap);
+                    (lib_icon_key(&path), px)
+                })
+                .collect();
+            post(h, WM_APP_LIB_ICON, Payload::LibIcons(batch));
+        });
     }
 
     /// How strongly the given control is hovered right now (0..1).
@@ -2646,6 +2818,17 @@ impl AppState {
             .and_then(|d| d.download_url.clone())
             .filter(|u| u.starts_with("http"))
             .unwrap_or_else(|| app.download_url());
+        // MSIX rows have no installer we are allowed to run: the Store client
+        // installs the signed package itself, so hand it the product page
+        // instead of queueing a download that could never finish.
+        if let Some(pid) = url.strip_prefix("store:") {
+            self.status = match crate::store::open_page(pid) {
+                Ok(()) => format!("已在微软商店中打开「{}」，请在那里完成安装", app.name),
+                Err(e) => format!("无法打开微软商店：{}", e),
+            };
+            self.invalidate();
+            return;
+        }
         let id = self.new_download(
             &app.name,
             &url,
@@ -4856,6 +5039,8 @@ impl AppState {
             | WM_APP_LIST
             | WM_APP_FALLBACK
             | WM_APP_ICON
+            | WM_APP_LIB_ICON
+            | WM_APP_SHELF
             | WM_APP_DETAIL
             | WM_APP_STATUS
             | WM_APP_DL_PROGRESS
@@ -5034,6 +5219,36 @@ impl AppState {
                     self.request_frame();
                 }
             }
+            (WM_APP_SHELF, Payload::Shelf(rows)) => {
+                self.merge_store_shelf(rows);
+            }
+            (WM_APP_LIB_ICON, Payload::LibIcons(items)) => {
+                // The pixels join the same upload queue as the store logos, so
+                // a hundred icons cost 1.5 ms per frame instead of one long
+                // stall while the user is trying to scroll the list.
+                let mut ok = 0;
+                for (key, px) in items {
+                    match px {
+                        Some(px) => {
+                            ok += 1;
+                            self.icon_inbox.push_back((key, px));
+                        }
+                        None => {
+                            self.lib_icon_failed.insert(key);
+                        }
+                    }
+                }
+                if std::env::var_os("ALLSTORE_ICON_LOG").is_some() {
+                    net::log(&format!(
+                        "LIBICON ok={} failed={}",
+                        ok,
+                        self.lib_icon_failed.len()
+                    ));
+                }
+                if !self.icon_inbox.is_empty() {
+                    self.request_frame();
+                }
+            }
             (WM_APP_DETAIL, Payload::Detail(Ok(d), epoch)) => {
                 if epoch == self.detail_epoch {
                     self.detail_extra = Some(d);
@@ -5162,6 +5377,16 @@ impl AppState {
     }
 }
 
+/// Bitmap-cache key for an installed executable's shell icon. The `lib:`
+/// prefix keeps the two icon spaces (remote logo URLs and local files) from
+/// ever colliding in `Gfx::icons`.
+pub(crate) fn lib_icon_key(path: &str) -> String {
+    let mut key = String::with_capacity(path.len() + 4);
+    key.push_str("lib:");
+    key.push_str(path);
+    key
+}
+
 pub(crate) fn in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
@@ -5274,6 +5499,23 @@ pub fn start_load(hwnd_usize: usize) {
             Ok((token, classes, merged.apps))
         })();
         post(hwnd_usize, WM_APP_DATA, Payload::Data(result, epoch));
+        // The Store shelf runs on its own clock: ~45 requests that each take
+        // seconds, so it never sits in front of the catalog that just painted.
+        // It writes its own cache and hands the rows over when they arrive.
+        if !crate::store::is_fresh() {
+            let mut tick = |done: usize, total: usize| {
+                post(
+                    hwnd_usize,
+                    WM_APP_STATUS,
+                    Payload::Status(format!("正在补充微软商店目录 {}/{}…", done, total)),
+                );
+            };
+            if let Ok(rows) = crate::store::catalog(&mut tick)
+                && !rows.is_empty()
+            {
+                post(hwnd_usize, WM_APP_SHELF, Payload::Shelf(rows));
+            }
+        }
     });
 }
 

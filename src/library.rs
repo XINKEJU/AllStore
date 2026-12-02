@@ -31,6 +31,9 @@ pub struct LibRow {
     pub version: String,
     pub publisher: String,
     pub launch: Option<PathBuf>,
+    /// File the shell draws the row's icon from (an `.exe`, or the vendor's
+    /// `.ico`/`.dll` when `DisplayIcon` points at one).
+    pub icon: Option<PathBuf>,
     pub uninstall: Option<String>,
     /// Set when the store catalog knows a newer build: (url, version, sha256).
     pub update: Option<(String, String, Option<String>)>,
@@ -53,6 +56,10 @@ impl AppState {
             rows.push(lib_row(a, &self.update_catalog, &catalog_norm));
         }
         self.lib_rows = rows;
+        // A new scan can point a row at a different executable (an update in
+        // place), so whatever the shell answered for the old one is stale.
+        self.lib_icon_wanted.clear();
+        self.lib_icon_failed.clear();
     }
 
     pub fn show_library(&mut self) {
@@ -209,14 +216,25 @@ impl AppState {
                 .outline(r, 12.0, p.border, if hovered { 1.2 } else { 0.8 });
 
             let icon = gfx::rect(r.left + 16.0, r.top + 16.0, r.left + 68.0, r.top + 68.0);
-            self.gfx.vgradient(
-                icon,
-                12.0,
-                p.accent_soft.mix(Color(1.0, 1.0, 1.0, 1.0), 0.10),
-                p.accent_soft,
-            );
-            let ch: String = row.name.chars().take(1).collect();
-            self.gfx.center_text(&ch, icon, 22, true, p.accent);
+            // The vendor's own icon, extracted from the executable the row
+            // launches. Rows without one keep the tinted letter tile, which is
+            // also what shows for the first frames after the page opens.
+            let drawn = match row.icon.as_ref() {
+                Some(p) => self
+                    .gfx
+                    .bitmap(&crate::app::lib_icon_key(&p.to_string_lossy()), icon),
+                None => false,
+            };
+            if !drawn {
+                self.gfx.vgradient(
+                    icon,
+                    12.0,
+                    p.accent_soft.mix(Color(1.0, 1.0, 1.0, 1.0), 0.10),
+                    p.accent_soft,
+                );
+                let ch: String = row.name.chars().take(1).collect();
+                self.gfx.center_text(&ch, icon, 22, true, p.accent);
+            }
 
             let slots = Self::lib_buttons(r);
             // Text stops before the left-most button; the "更新" slot is on the
@@ -292,6 +310,10 @@ impl AppState {
             );
         }
         self.gfx.pop_clip();
+        // Rows that still have no bitmap ask the shell for one; the call is
+        // throttled and only queues keys it has not already requested, so this
+        // costs nothing on a repaint where everything is drawn.
+        self.queue_library_icons();
     }
 }
 
@@ -464,11 +486,16 @@ fn best_update(
 }
 
 fn lib_row(a: &Installed, catalog: &[crate::model::App], catalog_norm: &[String]) -> LibRow {
+    let launch = installed::launch_path(a);
     LibRow {
         name: a.name.clone(),
         version: a.version.clone(),
         publisher: a.publisher.clone().unwrap_or_default(),
-        launch: installed::launch_path(a),
+        // DisplayIcon first: it is what the vendor considers its logo, and it
+        // can be an .ico or a .dll resource. The launch path is the fallback
+        // for keys that only publish `InstallLocation`.
+        icon: installed::icon_image(a).or_else(|| launch.clone()),
+        launch,
         uninstall: a.uninstall.clone(),
         update: best_update(catalog, catalog_norm, a),
     }

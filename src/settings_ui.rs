@@ -24,10 +24,13 @@ use crate::source::{self, Theme};
 
 /// Built-in feeds in the order they are listed. The label comes from the
 /// settings file's display name, which is exactly what `disabled` stores.
-const BUILTIN: [(&str, &str); 3] = [
+const BUILTIN: [(&str, &str); 4] = [
     ("联想应用商店", source::LENOVO),
     ("腾讯软件中心", source::TENCENT),
     ("GitHub 开源软件", source::GITHUB),
+    // The Store shelf is Microsoft-signed end to end, which is why it is the
+    // one feed a cautious user should never have to switch off.
+    ("微软商店", source::STORE),
 ];
 
 const HEADER_H: f32 = 30.0;
@@ -94,8 +97,8 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
 
     let src_header_y = y;
     y += HEADER_H;
-    let src_card = gfx::rect(x0, y, x1, y + CARD_PAD * 2.0 + ROW * 3.0);
-    let toggle_rows: Vec<D2D_RECT_F> = (0..3)
+    let src_card = gfx::rect(x0, y, x1, y + CARD_PAD * 2.0 + ROW * BUILTIN.len() as f32);
+    let toggle_rows: Vec<D2D_RECT_F> = (0..BUILTIN.len())
         .map(|i| {
             gfx::rect(
                 x0,

@@ -23,6 +23,9 @@ use crate::net;
 
 pub const LENOVO: &str = "联想";
 pub const TENCENT: &str = "腾讯";
+/// Microsoft Store shelf. Fetched through its own cache (see `store`) because
+/// a full refresh is ~45 requests and the result barely changes in a day.
+pub const STORE: &str = crate::store::NAME;
 
 /// Tencent category ids shown on pc.qq.com. One request each; the API always
 /// returns the most popular 28 entries of a category regardless of `p`/`n`.
@@ -531,6 +534,9 @@ pub fn catalog(
     if on(GITHUB) {
         jobs.push(GITHUB.into());
     }
+    if on(STORE) {
+        jobs.push(STORE.into());
+    }
     for c in &settings.custom {
         if on(&c.name) {
             jobs.push(c.name.clone());
@@ -566,6 +572,8 @@ pub fn catalog(
                         tencent()
                     } else if name == GITHUB {
                         github()
+                    } else if name == STORE {
+                        Ok(crate::store::cached())
                     } else {
                         match settings.custom.iter().find(|c| &c.name == name) {
                             Some(c) => custom(c),
@@ -601,6 +609,9 @@ pub fn catalog(
                 sources.push(name.clone());
                 out.extend(list);
             }
+            // A cold Store shelf is expected on the first run of the day: it
+            // warms itself in the background, so it is not a warning.
+            Ok(_) if name == STORE => {}
             Ok(_) => warnings.push(format!("{} 源没有返回任何应用", name)),
             Err(e) => {
                 net::log(&format!("SOURCE {} FAIL {}", name, e));
@@ -697,7 +708,7 @@ pub fn dedup(list: Vec<App>) -> Vec<App> {
     out
 }
 
-fn normalise(name: &str) -> String {
+pub(crate) fn normalise(name: &str) -> String {
     name.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())

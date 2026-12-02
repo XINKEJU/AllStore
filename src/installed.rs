@@ -486,6 +486,55 @@ fn expand_env(s: &str) -> String {
 
 /// Turn a `DisplayIcon` string into a verified executable path. Handles
 /// quotes, `,0` icon indices, trailing arguments and environment variables.
+/// `DisplayIcon` reduced to a file the shell can draw: `.exe`, `.ico`, `.dll`
+/// or `.png`. `display_exe` deliberately keeps only launchable executables,
+/// but an icon tile is happy with any of them — and a vendor that ships a
+/// standalone `.ico` (or points at a resource inside a `.dll`) still expects
+/// its own artwork on screen.
+pub fn icon_image(i: &Installed) -> Option<PathBuf> {
+    display_image(i.icon.as_deref()?)
+}
+
+fn display_image(raw: &str) -> Option<PathBuf> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let quoted = s.strip_prefix('"');
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(rest) = quoted {
+        candidates.push(rest.split('"').next().unwrap_or("").trim().to_string());
+    }
+    // `C:\app.ico,0` / `C:\app.dll,-101` / `C:\app.exe -silent`
+    let cut = s
+        .rfind(',')
+        .filter(|&i| {
+            s[i + 1..]
+                .trim()
+                .trim_start_matches('-')
+                .chars()
+                .all(|c| c.is_ascii_digit())
+        })
+        .unwrap_or(s.len());
+    candidates.push(s[..cut].trim().to_string());
+    if let Some(end) = s.to_ascii_lowercase().find(".exe") {
+        candidates.push(s[..end + 4].trim().to_string());
+    }
+    for c in candidates {
+        let p = PathBuf::from(expand_env(&c));
+        let ok = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "exe" | "ico" | "dll" | "png"
+            )
+        });
+        if ok && p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn display_exe(raw: &str) -> Option<PathBuf> {
     let s = raw.trim();
     if s.is_empty() {

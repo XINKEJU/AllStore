@@ -22,6 +22,7 @@ use windows::Win32::UI::Shell::ITaskbarList3;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::GUID;
 
+use crate::badge;
 use crate::catcache;
 use crate::downloads::{self, DlState, DlTask};
 use crate::gfx::{self, Color, Gfx, Palette};
@@ -545,6 +546,11 @@ pub struct AppState {
     /// Taskbar overlay progress for the download queue (ITaskbarList3).
     /// None when COM init failed — progress then lives only in the window.
     pub(crate) taskbar: Option<ITaskbarList3>,
+    /// Update count the shortcut badge and taskbar overlay already show.
+    /// `u32::MAX` forces the first sync; every later tick compares against it.
+    badge_count: u32,
+    /// Overlay HICON currently owned by the taskbar; replaced, never leaked.
+    badge_hicon: Option<HICON>,
     /// User preferences (enabled sources, custom sources, theme, download
     /// folder, concurrency), persisted next to the catalog cache.
     pub settings: source::Settings,
@@ -723,6 +729,8 @@ impl AppState {
                     .ok()
                     .and_then(|t| t.HrInit().ok().map(|_| t))
             },
+            badge_count: u32::MAX,
+            badge_hicon: None,
             settings: source::load_settings(),
             field: None,
             field_caret: 0,
@@ -3819,7 +3827,43 @@ impl AppState {
     /// Slow upkeep on the 500 ms clock. The update list has to stay true while
     /// the window sits open: an app installed from Explorer belongs in it, and
     /// an app whose installer just finished does not.
+    /// Mirror the update count onto the desktop shortcut and the taskbar
+    /// overlay. Driven by the 500 ms tick rather than the five places that
+    /// assign `updates`: a finished check, an install, a background rescan and
+    /// the startup cache load all converge here, and the compare is one usize.
+    fn sync_badge(&mut self) {
+        let n = self.updates.len() as u32;
+        if n == self.badge_count {
+            return;
+        }
+        self.badge_count = n;
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let overlay = if n == 0 {
+            badge::install(0, None, &exe);
+            None
+        } else {
+            match badge::build(n, BRAND_ICON_PNG) {
+                Some(art) => {
+                    badge::install(n, Some(&art.ico), &exe);
+                    art.overlay
+                }
+                // No artwork means no badge; leaving the shortcut untouched is
+                // better than pointing it at a broken icon.
+                None => return,
+            }
+        };
+        if let Some(tb) = &self.taskbar {
+            badge::set_overlay(tb, self.hwnd, overlay, n);
+        }
+        if let Some(old) = std::mem::replace(&mut self.badge_hicon, overlay) {
+            badge::destroy_icon(old);
+        }
+    }
+
     fn housekeeping(&mut self) {
+        self.sync_badge();
         if self
             .followup_scans
             .front()

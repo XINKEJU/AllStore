@@ -221,12 +221,14 @@ const NAV_WHEEL_STEP: f32 = 54.0;
 /// Wheel momentum, in DIPs and seconds. Each notch adds a velocity impulse
 /// that friction bleeds off frame by frame, so the list coasts after the
 /// wheel stops and builds speed while spinning — the physics every browser
-/// and phone scroller uses. Sized so one notch coasts one notch of travel
-/// (~40 DIP at 60 fps integration).
+/// and phone scroller uses. Sized so one notch coasts ~123 DIP measured
+/// (impulse over friction, about 1.5 rows), matching a browser's per-notch
+/// travel; the earlier 400-impulse sizing coasts only 44 DIP, which read as
+/// "several wheel turns barely move the page".
 const WHEEL_FRICTION: f32 = 9.0;
-const WHEEL_NOTCH_IMPULSE: f32 = 400.0;
-/// Cap for a fast spin, so a wild flick coasts ~4 notches, not forever.
-const WHEEL_VEL_MAX: f32 = 1400.0;
+const WHEEL_NOTCH_IMPULSE: f32 = 1200.0;
+/// Cap for a fast spin, so a wild flick coasts ~720 DIP, not forever.
+const WHEEL_VEL_MAX: f32 = 7000.0;
 /// Below this speed the coast is over — stop the clock instead of creeping.
 const WHEEL_VEL_STOP: f32 = 6.0;
 
@@ -1648,20 +1650,24 @@ impl AppState {
     fn scroll_by(&mut self, delta: f32, smooth: bool) {
         let max = self.max_scroll() as f32;
         if smooth {
+            // Touchpad deltas are throttled to a third of their raw amount:
+            // the fraction is kept so sub-DIP movements still accumulate.
             self.wheel_vel = 0.0;
-            let v = (self.scroll_frac + delta).clamp(0.0, max);
+            let v = (self.scroll_frac + delta / 3.0).clamp(0.0, max);
             self.scroll_frac = v;
             self.scroll_target = v;
             self.scroll = v.round() as i32;
         } else {
             self.scroll_target = (self.scroll_target + delta).clamp(0.0, max);
-            let s = delta.signum();
+            // Free-spin wheels pack several notches into one message
+            // (±240, ±480…); each notch contributes its own impulse.
+            let notches = delta / 120.0;
             // Reverse input kills the momentum instead of fighting it.
-            if self.wheel_vel != 0.0 && self.wheel_vel.signum() != s {
+            if self.wheel_vel != 0.0 && self.wheel_vel.signum() != notches.signum() {
                 self.wheel_vel = 0.0;
             }
-            self.wheel_vel =
-                (self.wheel_vel + WHEEL_NOTCH_IMPULSE * s).clamp(-WHEEL_VEL_MAX, WHEEL_VEL_MAX);
+            self.wheel_vel = (self.wheel_vel + WHEEL_NOTCH_IMPULSE * notches)
+                .clamp(-WHEEL_VEL_MAX, WHEEL_VEL_MAX);
             self.start_anim();
         }
     }
@@ -3635,8 +3641,13 @@ impl AppState {
                 let per_px = self.scroll_max as f32 / (track.bottom - track.top).max(1.0);
                 let page = (thumb.bottom - thumb.top) * 0.8 * per_px;
                 // A track click pages, and glides there like the wheel does —
-                // the page-sized leap should not teleport.
-                self.scroll_by(if y < thumb.top { -page } else { page }, false);
+                // the page-sized leap should not teleport. Impulse over
+                // friction is the coast distance, so scale for exactly one
+                // page instead of one wheel notch.
+                let dist = if y < thumb.top { -page } else { page };
+                self.scroll_target = (self.scroll_frac + dist).clamp(0.0, self.scroll_max as f32);
+                self.wheel_vel = (dist * WHEEL_FRICTION).clamp(-WHEEL_VEL_MAX, WHEEL_VEL_MAX);
+                self.start_anim();
                 self.invalidate();
             }
             unsafe {
@@ -3994,10 +4005,12 @@ impl AppState {
                     self.paint_now();
                     return Some(LRESULT(0));
                 }
-                // `delta / 3` is kept as a float and never rounded: rounding a
-                // small touchpad notch to whole DIPs threw away the movements
-                // that make the list track the finger.
-                self.scroll_by(-(delta as f32) / 3.0, smooth);
+                // The raw delta is handed over whole: touchpad fractions are
+                // scaled inside `scroll_by`, mouse notches are measured in
+                // full notches so each one carries its own impulse. Keeping
+                // the float (no rounding) is what lets a small touchpad notch
+                // still move the list instead of collapsing to zero.
+                self.scroll_by(-(delta as f32), smooth);
                 // Cards are only given a logo when they come into view: the
                 // initial pass covers the first screen, scrolling pulls the
                 // next batch without ever firing 850 requests at once.
@@ -5138,10 +5151,11 @@ mod tests {
     }
 
     #[test]
-    fn one_notch_coasts_about_one_notch_of_travel() {
+    fn one_notch_coasts_like_a_browser_notch() {
         // Momentum sizing: the impulse over friction is the total coasting
-        // distance, and it must land on one notch (~40 DIP) — otherwise a
-        // single spin either barely moves or overshoots wildly.
+        // distance. One notch must coast ~133 DIP (about 1.5 rows) — the
+        // earlier 40 DIP sizing made several wheel turns barely move the
+        // page.
         let mut pos = 100.0;
         let mut vel = WHEEL_NOTCH_IMPULSE;
         let dt = 1.0 / 60.0;
@@ -5151,12 +5165,35 @@ mod tests {
             steps += 1;
         }
         let dist = pos - 100.0;
+        // 123 DIP measured: semi-implicit integration decays before moving,
+        // so the coast lands under the 133 DIP theoretical mark — still 3x
+        // the old 40 DIP and one-plus rows of travel per notch.
         assert!(
-            (dist - 40.0).abs() < 1.5,
-            "coast {} DIP, expected ~40",
+            (dist - 123.0).abs() < 3.0,
+            "coast {} DIP, expected ~123",
             dist
         );
         assert!((steps as f32 * dt) < 1.0, "coast must end within a second");
+    }
+
+    #[test]
+    fn fast_spin_cap_coasts_far_but_settles() {
+        // The velocity cap bounds a wild flick: ~780 DIP of coasting that
+        // still settles in under a second instead of drifting forever.
+        let mut pos = 0.0;
+        let mut vel = WHEEL_VEL_MAX;
+        let dt = 1.0 / 60.0;
+        let mut steps = 0;
+        while vel != 0.0 && steps < 600 {
+            (pos, vel) = AppState::coast_step(pos, vel, dt, 100_000.0);
+            steps += 1;
+        }
+        assert!(
+            (pos - 720.0).abs() < 8.0,
+            "cap coast {} DIP, expected ~720",
+            pos
+        );
+        assert!((steps as f32 * dt) < 1.0, "cap coast must settle fast");
     }
 
     #[test]

@@ -221,16 +221,20 @@ const NAV_WHEEL_STEP: f32 = 54.0;
 /// Wheel momentum, in DIPs and seconds. Each notch adds a velocity impulse
 /// that friction bleeds off frame by frame, so the list coasts after the
 /// wheel stops and builds speed while spinning — the physics every browser
-/// and phone scroller uses. Sized so one notch coasts ~123 DIP measured
-/// (impulse over friction, about 1.5 rows), matching a browser's per-notch
-/// travel; the earlier 400-impulse sizing coasts only 44 DIP, which read as
-/// "several wheel turns barely move the page".
+/// and phone scroller uses. One notch coasts ~116 DIP measured (about 1.5
+/// rows) and settles in ~0.32 s; a capped flick coasts ~713 DIP in ~0.5 s.
+/// The earlier 400-impulse sizing coasts only 44 DIP, which read as "several
+/// wheel turns barely move the page".
 const WHEEL_FRICTION: f32 = 9.0;
 const WHEEL_NOTCH_IMPULSE: f32 = 1200.0;
-/// Cap for a fast spin, so a wild flick coasts ~720 DIP, not forever.
+/// Cap for a fast spin, so a wild flick coasts ~700 DIP, not forever.
 const WHEEL_VEL_MAX: f32 = 7000.0;
 /// Below this speed the coast is over — stop the clock instead of creeping.
-const WHEEL_VEL_STOP: f32 = 6.0;
+/// 80 DIP/s is about one device pixel per frame at 60 fps: the tail below it
+/// is invisible, so cutting it there makes the stop land crisply instead of
+/// dragging a half-second crawl that then freezes (the "weird start/stop"
+/// feel of the 6 DIP/s threshold).
+const WHEEL_VEL_STOP: f32 = 80.0;
 
 /// The header logo is the real app icon, compiled into the binary (16 KB) so
 /// the window never depends on a file next to the exe.
@@ -5153,9 +5157,10 @@ mod tests {
     #[test]
     fn one_notch_coasts_like_a_browser_notch() {
         // Momentum sizing: the impulse over friction is the total coasting
-        // distance. One notch must coast ~133 DIP (about 1.5 rows) — the
-        // earlier 40 DIP sizing made several wheel turns barely move the
-        // page.
+        // distance. One notch must coast ~116 DIP (about 1.5 rows) and land
+        // crisply — the earlier 40 DIP sizing made several wheel turns
+        // barely move the page, and the long crawl tail made it read as
+        // mushy.
         let mut pos = 100.0;
         let mut vel = WHEEL_NOTCH_IMPULSE;
         let dt = 1.0 / 60.0;
@@ -5165,21 +5170,27 @@ mod tests {
             steps += 1;
         }
         let dist = pos - 100.0;
-        // 123 DIP measured: semi-implicit integration decays before moving,
-        // so the coast lands under the 133 DIP theoretical mark — still 3x
-        // the old 40 DIP and one-plus rows of travel per notch.
+        // ~116 DIP measured: semi-implicit integration decays before moving,
+        // and the 80 DIP/s stop threshold trims the invisible tail — still
+        // one-plus rows of travel per notch, like a browser.
         assert!(
-            (dist - 123.0).abs() < 3.0,
-            "coast {} DIP, expected ~123",
+            (dist - 116.0).abs() < 3.0,
+            "coast {} DIP, expected ~116",
             dist
         );
-        assert!((steps as f32 * dt) < 1.0, "coast must end within a second");
+        // The stop must land crisply: under 0.4 s instead of the 0.6 s crawl
+        // the old 6 DIP/s threshold produced.
+        assert!(
+            (steps as f32 * dt) < 0.4,
+            "one notch must settle in ~0.3 s, took {}",
+            steps as f32 * dt
+        );
     }
 
     #[test]
     fn fast_spin_cap_coasts_far_but_settles() {
-        // The velocity cap bounds a wild flick: ~780 DIP of coasting that
-        // still settles in under a second instead of drifting forever.
+        // The velocity cap bounds a wild flick: ~713 DIP of coasting that
+        // settles in about half a second instead of drifting forever.
         let mut pos = 0.0;
         let mut vel = WHEEL_VEL_MAX;
         let dt = 1.0 / 60.0;
@@ -5189,11 +5200,15 @@ mod tests {
             steps += 1;
         }
         assert!(
-            (pos - 720.0).abs() < 8.0,
-            "cap coast {} DIP, expected ~720",
+            (pos - 713.0).abs() < 8.0,
+            "cap coast {} DIP, expected ~713",
             pos
         );
-        assert!((steps as f32 * dt) < 1.0, "cap coast must settle fast");
+        assert!(
+            (steps as f32 * dt) < 0.6,
+            "cap coast must settle in ~0.5 s, took {}",
+            steps as f32 * dt
+        );
     }
 
     #[test]

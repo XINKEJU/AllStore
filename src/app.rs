@@ -1174,6 +1174,14 @@ impl AppState {
         {
             state.active_nav = i;
             state.nav_pill = Motion::new(state.nav_y(i));
+            // A remembered category needs its page, not just its highlight.
+            // The cache above painted the whole catalog, which left the
+            // sidebar pointing at, say, 影音图像 while the grid still showed
+            // 推荐 — the click looked ignored. The local rows for that
+            // category go up now and the worker fills in the rest.
+            if i != 0 {
+                state.select_nav(i);
+            }
         }
         state
     }

@@ -258,11 +258,19 @@ impl Gfx {
                 .map_err(|e| format!("D2D1CreateFactory: {}", e))?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory: {}", e))?;
+            // Present must not block on the vertical retrace: the pacer thread
+            // already waits on `DwmFlush`, and a second vsync wait inside
+            // `EndDraw` turns every frame into a full refresh-period stall.
+            // That stall is invisible while the app is idle, but during a fast
+            // spin the UI thread spends ~95 % of each refresh period parked in
+            // present, so wheel and click messages queue up behind it and the
+            // whole app feels sticky. Letting DWM do the pacing keeps the loop
+            // free to answer input between frames.
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES::default();
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd,
                 pixelSize: D2D_SIZE_U { width, height },
-                ..Default::default()
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
             };
             let rt = factory
                 .CreateHwndRenderTarget(&rt_props, &hwnd_props)
@@ -323,7 +331,7 @@ impl Gfx {
                     width: self.phys_w.max(1),
                     height: self.phys_h.max(1),
                 },
-                ..Default::default()
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
             };
             let Ok(rt) = self
                 .factory

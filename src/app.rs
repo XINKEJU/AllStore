@@ -827,7 +827,7 @@ pub struct AppState {
     /// Opt-in frame accounting (`ALLSTORE_FRAME_LOG=1`): once a second the log
     /// gets the real frame rate and paint cost, so "it feels slow" can be
     /// checked against numbers instead of guessed at.
-    frame_probe: bool,
+    pub(crate) frame_probe: bool,
     /// Opt-in per-frame scroll trace (`ALLSTORE_SCROLL_TRACE=1`): logs the
     /// curve's position every frame, so a "feels wrong" report can be checked
     /// against the actual trajectory.
@@ -836,6 +836,24 @@ pub struct AppState {
     frame_count: u32,
     frame_total: f32,
     frame_max: f32,
+    /// Per-phase paint cost while the probe is on, in ms:
+    /// `[prep, chrome, content, status, present]`. Summed over the reporting
+    /// window, with the worst single sample kept alongside. Splitting the
+    /// frame is what tells "the GPU is the wall" apart from "we are drawing
+    /// the same static sidebar 240 times a second".
+    cost_sum: [f32; 5],
+    cost_worst: [f32; 5],
+    /// Frame arrival gap while the probe runs: max gap plus how many gaps
+    /// exceeded 8 ms, so a pacer stall is visible as a hole, not just a low
+    /// average frame rate.
+    last_step: Instant,
+    gap_max: f32,
+    gap_hits: u32,
+    /// When the last repaint was requested. The pacer keeps running for a
+    /// short tail after the last request instead of stopping on the very next
+    /// frame: a precision touchpad streams a message every few milliseconds,
+    /// and starting a fresh pacer thread per message was pure churn.
+    last_request: Instant,
     pub status: String,
     /// Last painted status text and its fade, so a new line eases in instead
     /// of snapping while the rest of the frame stays still.
@@ -881,6 +899,14 @@ pub struct AppState {
     list_epoch: u64,
     detail_epoch: u64,
     pending_icons: HashSet<String>,
+    /// Decoded logos waiting for a GPU upload, drained a slice per frame.
+    ///
+    /// `CreateBitmap` costs about a millisecond per image, so uploading a
+    /// 24-icon batch in one message froze the UI thread for ~26 ms — one
+    /// visible hitch every 400 ms while a fast spin pulls new rows into view.
+    /// The queue lets each frame spend a fixed slice instead, which spreads
+    /// the same work over frames the pacer was going to draw anyway.
+    icon_inbox: VecDeque<(String, gfx::DecodedIcon)>,
     /// Throttle for scroll-triggered icon fetching (see `WM_MOUSEWHEEL`).
     last_icon_queue: Instant,
     /// Taskbar overlay progress for the download queue (ITaskbarList3).
@@ -1036,6 +1062,12 @@ impl AppState {
             frame_count: 0,
             frame_total: 0.0,
             frame_max: 0.0,
+            cost_sum: [0.0; 5],
+            cost_worst: [0.0; 5],
+            last_step: Instant::now(),
+            gap_max: 0.0,
+            gap_hits: 0,
+            last_request: Instant::now(),
             status: "正在连接应用目录…".into(),
             status_prev: String::new(),
             status_anim: Motion::new(1.0),
@@ -1061,6 +1093,7 @@ impl AppState {
             list_epoch: 0,
             detail_epoch: 0,
             pending_icons: HashSet::new(),
+            icon_inbox: VecDeque::new(),
             last_icon_queue: Instant::now(),
             taskbar: unsafe {
                 CoCreateInstance::<_, ITaskbarList3>(&CLSID_TASKBARLIST, None, CLSCTX_ALL)
@@ -1574,6 +1607,13 @@ impl AppState {
     }
 
     fn set_apps(&mut self, apps: Vec<App>, title: &str) {
+        self.set_apps_opts(apps, title, true);
+    }
+
+    /// `animate = false` replaces the rows of a page that is already on
+    /// screen (the worker finishing a category the user is looking at), so the
+    /// filled-in result arrives without replaying the entry animation.
+    fn set_apps_opts(&mut self, apps: Vec<App>, title: &str, animate: bool) {
         self.catalog_all = apps;
         self.recompute_sources();
         self.apply_source_filter();
@@ -1601,7 +1641,9 @@ impl AppState {
             ),
         };
         self.queue_icons();
-        self.bump_page();
+        if animate {
+            self.bump_page();
+        }
         self.invalidate();
     }
 
@@ -1678,14 +1720,28 @@ impl AppState {
     /// Repaint before returning to the message loop.
     ///
     /// `InvalidateRect` only queues a paint, and WM_PAINT is the lowest
-    /// priority message there is: while the wheel is spinning the queue never
-    /// drains, so several notches collapse into one paint and the list moves in
-    /// lumps. Painting inline keeps every notch on its own frame.
-    fn paint_now(&self) {
+    /// priority message there is, so a burst of input can pile up in front of
+    /// it. Painting inline solved that by drawing once per message, but at
+    /// 240 Hz each inline present also competes with the pacer's own frame,
+    /// and a fast spin then pays two presents per notch — the queue grows and
+    /// every click lands late.
+    ///
+    /// The fix is to let the pacer own the clock: an input path only marks the
+    /// window dirty (and wakes the pacer), so ten notches in 300 ms collapse
+    /// into the frames that actually fit between refreshes, each showing the
+    /// newest state. Nothing is ever drawn twice for the same message.
+    fn request_frame(&mut self) {
+        self.last_request = Instant::now();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
-            // A zero-sized update rect means "everything that is invalid".
-            let _ = UpdateWindow(self.hwnd);
+        }
+        // Keep the compositor-paced clock alive while the hand is moving, so
+        // the next vblank paints this state instead of waiting for WM_PAINT to
+        // win the queue. Only a cold clock is started: restarting it on every
+        // message would reset `last_tick` and shorten `dt`, which slows every
+        // damping animation that reads it.
+        if !self.anim_running {
+            self.start_anim();
         }
     }
 
@@ -1702,6 +1758,9 @@ impl AppState {
     fn start_anim(&mut self) {
         self.last_tick = Instant::now();
         if !self.anim_running {
+            if self.frame_probe {
+                net::log("PACER start");
+            }
             self.anim_running = true;
             start_pacer(self.hwnd);
         }
@@ -1709,6 +1768,9 @@ impl AppState {
 
     fn stop_anim(&mut self) {
         if self.anim_running {
+            if self.frame_probe {
+                net::log("PACER stop");
+            }
             self.anim_running = false;
             PACER_ON.store(false, Ordering::SeqCst);
             FRAME_PENDING.store(0, Ordering::SeqCst);
@@ -1727,16 +1789,36 @@ impl AppState {
         self.frame_max = self.frame_max.max(ms);
         let wall = self.frame_window.elapsed().as_secs_f32();
         if wall >= 1.0 {
+            let n = self.frame_count as f32;
             net::log(&format!(
-                "FRAME fps={:.0} paint_avg={:.2}ms paint_max={:.2}ms",
+                "FRAME fps={:.0} paint_avg={:.2}ms paint_max={:.2}ms \
+                 gap_max={:.1}ms gaps>8ms={} \
+                 prep={:.2}/{:.2} chrome={:.2}/{:.2} content={:.2}/{:.2} \
+                 status={:.2}/{:.2} present={:.2}/{:.2}",
                 self.frame_count as f32 / wall,
-                self.frame_total / self.frame_count as f32,
-                self.frame_max
+                self.frame_total / n,
+                self.frame_max,
+                self.gap_max,
+                self.gap_hits,
+                self.cost_sum[0] / n,
+                self.cost_worst[0],
+                self.cost_sum[1] / n,
+                self.cost_worst[1],
+                self.cost_sum[2] / n,
+                self.cost_worst[2],
+                self.cost_sum[3] / n,
+                self.cost_worst[3],
+                self.cost_sum[4] / n,
+                self.cost_worst[4],
             ));
             self.frame_window = Instant::now();
             self.frame_count = 0;
             self.frame_total = 0.0;
             self.frame_max = 0.0;
+            self.cost_sum = [0.0; 5];
+            self.cost_worst = [0.0; 5];
+            self.gap_max = 0.0;
+            self.gap_hits = 0;
         }
     }
 
@@ -1747,6 +1829,10 @@ impl AppState {
     fn step_frame(&mut self) {
         let dt = self.last_tick.elapsed().as_secs_f32().clamp(0.001, 0.05);
         self.last_tick = Instant::now();
+        // Logo uploads are on the frame clock: a fixed slice per frame keeps
+        // the cost predictable, and the queue doubles as the "keep pacing"
+        // signal so a batch still drains after the motion stops.
+        self.pump_icon_inbox();
         let mut live = self.hover_anim.step(dt);
         self.nav_pill.set(self.nav_y(self.active_nav));
         live |= self.nav_pill.step_spring(dt, &mut self.nav_pill_v);
@@ -1811,9 +1897,38 @@ impl AppState {
             }
         }
         if !live {
-            self.stop_anim();
+            // A pending logo upload still needs frames even when every eased
+            // value has settled, otherwise the queue stalls with placeholders
+            // on screen. A recent input request keeps the pacer warm as well,
+            // so a touchpad stream does not start a thread per message.
+            let warm = self.last_request.elapsed() < Duration::from_millis(200);
+            if self.icon_inbox.is_empty() && !warm {
+                self.stop_anim();
+            }
         }
         self.invalidate();
+    }
+
+    /// Spend a fixed slice of this frame on logo uploads.
+    ///
+    /// `CreateBitmap` + `CopyFromMemory` cost about a millisecond per image on
+    /// the render thread, so posting a whole batch as one message froze the
+    /// UI for ~26 ms — one visible hitch every 400 ms during a fast spin, just
+    /// when the user is moving quickly. Draining the queue a slice at a time
+    /// spreads the same work across frames that were going to be drawn anyway.
+    fn pump_icon_inbox(&mut self) {
+        let start = Instant::now();
+        let budget = Duration::from_micros(1500);
+        let mut any = false;
+        while let Some((key, px)) = self.icon_inbox.pop_front() {
+            any |= self.gfx.upload_icon(key, &px);
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+        if any {
+            self.invalidate();
+        }
     }
 
     /// How strongly the given control is hovered right now (0..1).
@@ -2127,9 +2242,34 @@ impl AppState {
             return;
         }
         let epoch = self.next_epoch();
-        self.status = format!("正在加载「{}」…", item.label);
-        self.loading = true;
-        self.invalidate();
+        // Paint the rows we already hold for this category before the request
+        // goes out. A click that leaves the previous page up for a second and
+        // a half reads as a slow app even when the network is the slow part;
+        // the local rows make the switch instant and the worker replaces them
+        // with the full page as soon as it answers.
+        let local: Vec<App> = self
+            .home
+            .iter()
+            .filter(|a| {
+                a.category
+                    .as_deref()
+                    .is_some_and(|c| item.cats.iter().any(|k| k == c))
+            })
+            .cloned()
+            .collect();
+        if local.is_empty() {
+            self.status = format!("正在加载「{}」…", item.label);
+            self.loading = true;
+            self.invalidate();
+        } else {
+            self.set_apps_opts(local, &item.label, true);
+            self.loading = true;
+            self.status = format!(
+                "「{}」·  已显示本地 {} 款  ·  正在补全…",
+                item.label,
+                self.apps.len()
+            );
+        }
         let h = self.hwnd_usize();
         let token = self.token.clone();
         let label = item.label.clone();
@@ -2759,6 +2899,7 @@ impl AppState {
     // -----------------------------------------------------------------------
 
     pub fn render(&mut self) {
+        let t_frame = Instant::now();
         unsafe {
             let mut rc = RECT::default();
             if GetClientRect(self.hwnd, &mut rc).is_ok() {
@@ -2792,11 +2933,13 @@ impl AppState {
         }
         self.gfx.begin();
 
+        let t_chrome = Instant::now();
         // Content background first; the header and nav paint over it.
         self.gfx
             .fill(gfx::rect(NAV_W, TOP_H, w, h - STATUS_H), p.bg);
         self.render_header(w);
         self.render_nav(h);
+        let t_content = Instant::now();
 
         // Everything below is clipped to the content pane, so scrolling text
         // cannot cover the header, navigation or status bar.
@@ -2821,6 +2964,7 @@ impl AppState {
         }
         self.draw_scrollbar(w, h);
         self.gfx.pop_clip();
+        let t_scrollbar = Instant::now();
 
         // Status bar: message on the left, live download progress in the
         // middle and a permanent shortcut into the download centre.
@@ -2889,7 +3033,23 @@ impl AppState {
         }
         // Present also recovers from a lost D2D device. Its bitmap cache is
         // cleared by the rebuild, so re-queue logos before the next frame.
+        let t_present = Instant::now();
         self.gfx.present();
+        if self.frame_probe {
+            let t_end = Instant::now();
+            let ms = |a: Instant, b: Instant| (b - a).as_secs_f32() * 1000.0;
+            let phases = [
+                ms(t_frame, t_chrome),
+                ms(t_chrome, t_content),
+                ms(t_content, t_scrollbar),
+                ms(t_scrollbar, t_present),
+                ms(t_present, t_end),
+            ];
+            for (i, v) in phases.iter().enumerate() {
+                self.cost_sum[i] += v;
+                self.cost_worst[i] = self.cost_worst[i].max(*v);
+            }
+        }
         if self.gfx.take_device_reset() {
             self.queue_icons();
         }
@@ -3188,7 +3348,7 @@ impl AppState {
 
     fn render_browse(&mut self, w: f32, h: f32) {
         let p = self.gfx.pal;
-        let title = if self.loading {
+        let title = if self.loading && self.apps.is_empty() {
             "正在连接应用目录…".to_string()
         } else {
             self.list_title.clone()
@@ -4368,7 +4528,7 @@ impl AppState {
                             self.start_anim();
                         }
                     }
-                    self.paint_now();
+                    self.request_frame();
                     return Some(LRESULT(0));
                 }
                 // The raw delta is handed over whole: touchpad fractions are
@@ -4384,7 +4544,7 @@ impl AppState {
                     self.last_icon_queue = Instant::now();
                     self.queue_icons();
                 }
-                self.paint_now();
+                self.request_frame();
                 Some(LRESULT(0))
             }
             WM_CHAR => {
@@ -4500,6 +4660,14 @@ impl AppState {
             }
             WM_APP_FRAME => {
                 let started = Instant::now();
+                if self.frame_probe {
+                    let gap = self.last_step.elapsed().as_secs_f32() * 1000.0;
+                    self.last_step = Instant::now();
+                    self.gap_max = self.gap_max.max(gap);
+                    if gap > 8.0 {
+                        self.gap_hits += 1;
+                    }
+                }
                 self.step_frame();
                 // Paint inside the frame instead of letting WM_PAINT queue up
                 // behind other input: at 240 Hz a deferred paint lands a whole
@@ -4631,7 +4799,17 @@ impl AppState {
             (WM_APP_LIST, Payload::List(Ok((apps, title)), epoch)) => {
                 if epoch == self.list_epoch {
                     self.load_error = None;
-                    self.set_apps(apps, &title);
+                    // The same page is already on screen when the local rows
+                    // were painted first: keep the offset the user scrolled to
+                    // and skip the entry animation, so filling in the rest
+                    // does not look like a reload.
+                    let filling = self.list_title == title && !self.apps.is_empty();
+                    let saved = self.scroll;
+                    self.set_apps_opts(apps, &title, !filling);
+                    if filling {
+                        let max = self.max_scroll();
+                        self.set_scroll(saved.min(max));
+                    }
                 }
             }
             (WM_APP_LIST, Payload::List(Err(e), epoch)) => {
@@ -4647,17 +4825,16 @@ impl AppState {
                 }
             }
             (WM_APP_ICON, Payload::IconBatch(items)) => {
-                // One invalidate per batch: painting after every single logo
-                // of 850 churned the whole redraw for no visible difference.
-                let mut any = false;
+                // Queue only: the GPU upload happens on the next frame, inside
+                // `pump_icon_inbox`, so a batch never blocks the input loop.
                 for (key, px) in items {
                     self.pending_icons.remove(&key);
                     if let Some(px) = px {
-                        any |= self.gfx.upload_icon(key, &px);
+                        self.icon_inbox.push_back((key, px));
                     }
                 }
-                if any {
-                    self.invalidate();
+                if !self.icon_inbox.is_empty() {
+                    self.request_frame();
                 }
             }
             (WM_APP_DETAIL, Payload::Detail(Ok(d), epoch)) => {
@@ -4937,8 +5114,20 @@ pub unsafe extern "system" fn wndproc(
         PostQuitMessage(0);
         return LRESULT(0);
     }
-    st.handle(msg, wparam, lparam)
-        .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
+    let started = std::time::Instant::now();
+    let out = st
+        .handle(msg, wparam, lparam)
+        .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam));
+    // Opt-in slow-message log: input work happens on this thread, so a click
+    // that walks 850 rows shows up here as one long message, not as a slow
+    // frame. Anything over 4 ms is worth naming.
+    if st.frame_probe {
+        let ms = started.elapsed().as_secs_f32() * 1000.0;
+        if ms >= 4.0 {
+            net::log(&format!("SLOWMSG msg=0x{:04X} {:.2}ms", msg, ms));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

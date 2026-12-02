@@ -563,8 +563,11 @@ impl AppState {
     }
 
     pub(crate) fn set_local_snapshot(&mut self, snap: Vec<Installed>) -> bool {
+        let probe = self.frame_probe;
+        let t0 = Instant::now();
         self.invalidate_detail_layout();
         self.inventory = Inventory::new(snap);
+        let build = t0.elapsed();
         self.last_local_scan = Instant::now();
         if self.update_catalog.is_empty() {
             // Nothing to compare against. Showing counts from a cache that can
@@ -579,6 +582,14 @@ impl AppState {
             return had;
         }
         let items = update::rescan_with(&self.update_catalog, self.inventory.apps(), &self.ignored);
+        if probe {
+            net::log(&format!(
+                "SNAPSHOT inventory={:.2}ms compare={:.2}ms rows={}",
+                build.as_secs_f32() * 1000.0,
+                t0.elapsed().as_secs_f32() * 1000.0 - build.as_secs_f32() * 1000.0,
+                items.len()
+            ));
+        }
         let changed = items.len() != self.updates.len()
             || items.iter().zip(self.updates.iter()).any(|(a, b)| {
                 a.soft_id != b.soft_id || a.current != b.current || a.latest != b.latest

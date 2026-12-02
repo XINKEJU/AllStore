@@ -2,6 +2,7 @@
 //! registry keys. This data never leaves the machine: matching against the
 //! store catalog happens locally (see `update.rs`).
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -388,20 +389,31 @@ pub struct InstalledApp {
     pub launch: Option<PathBuf>,
 }
 
-/// A snapshot of the local inventory with normalized names and resolved
-/// launch paths, so painting a page of cards does no registry or disk I/O.
+/// A snapshot of the local inventory with normalized names, so matching a
+/// catalog row does no registry I/O.
+///
+/// Launch paths are resolved lazily: finding the real executable sometimes
+/// enumerates the install folder, and doing that for every installed app up
+/// front cost ~50 ms on the UI thread each time the snapshot was rebuilt — a
+/// visible hitch after every install and on every window activation. Only the
+/// handful of rows actually being painted ever ask for a path.
 #[derive(Debug, Clone, Default)]
 pub struct Inventory {
     apps: Vec<Installed>,
     norm: Vec<String>,
-    launch: Vec<Option<PathBuf>>,
+    launch: Vec<OnceCell<Option<PathBuf>>>,
 }
 
 impl Inventory {
     pub fn new(apps: Vec<Installed>) -> Self {
         let norm = apps.iter().map(|a| normalize(&a.name)).collect();
-        let launch = apps.iter().map(launch_path).collect();
+        let launch = apps.iter().map(|_| OnceCell::new()).collect();
         Self { apps, norm, launch }
+    }
+
+    /// Launch path for row `idx`, resolved once on first use.
+    fn launch_at(&self, idx: usize) -> &Option<PathBuf> {
+        self.launch[idx].get_or_init(|| launch_path(&self.apps[idx]))
     }
 
     pub fn apps(&self) -> &[Installed] {
@@ -426,8 +438,8 @@ impl Inventory {
                 let prev = &self.apps[b];
                 is_newer(&cand.version, &prev.version)
                     || (cand.version == prev.version
-                        && self.launch[idx].is_some()
-                        && self.launch[b].is_none())
+                        && self.launch_at(idx).is_some()
+                        && self.launch_at(b).is_none())
             });
             if better {
                 best = Some(idx);
@@ -440,7 +452,7 @@ impl Inventory {
         Some(InstalledApp {
             version,
             outdated,
-            launch: self.launch[i].clone(),
+            launch: self.launch_at(i).clone(),
         })
     }
 }

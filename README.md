@@ -2,11 +2,70 @@
 
 <img src="assets/icon.png" width="96" alt="AllStore icon">
 
-> **AllStore**（原 MindosShop）—— 聚合联想、腾讯、GitHub、微软商店与 Chocolatey 五个内置来源的原生 Windows 软件商店，1610 款应用，单文件约 1 MB。
+> **AllStore**（原 MindosShop）—— 聚合联想、腾讯、GitHub、微软商店、Chocolatey 与 Scoop 六个内置来源的原生 Windows 软件商店，1936 款应用，单文件约 1 MB。
 
-一个纯净、轻量的原生 Windows 应用商店客户端。数据来自联想应用商店与腾讯软件中心的公开内容接口、GitHub Release、**微软商店官方接口**，以及 **Chocolatey 社区仓库**（可再加自定义 JSON 源）；**不含**广告、运营位、捆绑推荐、热搜推广词与遥测上报。
+一个纯净、轻量的原生 Windows 应用商店客户端。数据来自联想应用商店与腾讯软件中心的公开内容接口、GitHub Release、**微软商店官方接口**、**Chocolatey 社区仓库**与 **Scoop 主桶清单**（可再加自定义 JSON 源）；**不含**广告、运营位、捆绑推荐、热搜推广词与遥测上报。
 
-当前版本：**0.20.0**
+当前版本：**0.21.0**
+
+## 0.21.0：接入 Scoop 主桶（334 款，便携包只交文件不执行）
+
+目录从 1610 款涨到 **1936 款**。这一版接的是一个"清单里就有真相"的源，代价小，但要处理的是一类新东西：**装不了、只能给你文件的程序**。
+
+### 一桶一个归档，不用逐个请求
+
+Scoop 的清单是 1732 个手写 JSON，但整桶可以一次拿走：`github.com/ScoopInstaller/Main/archive/refs/heads/master.zip` 只有 **1.16 MB**。所以这里没有逐条抓取，也没有 Chocolatey 那样的下载期解析——一条清单自带**厂商地址 + SHA-256**，解析完就是可下载的卡片，点下载直接用。
+
+这桶清单比任何商业门户都诚实，也正因为诚实，**1732 条里只有 334 条是客户端能装的**：
+
+| 被挡掉的原因 | 数量 |
+|---|---|
+| `zip` 包（Scoop 解压后 shim，我们没有 shim 机制） | 1010 |
+| `gz` / `7z` / `jar` / `tgz` / `xz` 归档 | 205 |
+| 依赖别的包（`depends`，客户端不解决依赖图） | 55 |
+| `installer.script` / `psmodule`（安装过程是一段只能由 Scoop 执行的脚本） | 50 |
+| 多文件包（`url` 是数组，摘要也是数组） | 44 |
+| 摘要不是 64 位十六进制（sha512 等） | 23 |
+| 明文 `http://` 地址 | 1 |
+
+留下 334 条：**47 个安装包 + 287 个便携包**。
+
+### 便携包：下载即完成，不执行
+
+`buf.exe`、`bicep.exe`、`busybox.exe` 这类单文件工具，Scoop 的做法是把它们 shim 进 `PATH`。我们把它们当安装包处理会怎样？点「安装」→ 一个控制台闪一下 → 什么都不发生。这正是这个项目一直在修的那类"卡片骗人"。
+
+所以模型里多了一个字段：
+
+- 判据是**清单自己说的**：有 `bin` 就是被 shim 的可执行文件，一律按便携处理；没有 `bin` 时再看文件名是否带 `setup` / `install` / `installer`。判成便携最多是少一个「安装」按钮，判成安装包却会真的执行一个 CLI——两个方向的代价不对称，所以往安全的一侧倒
+- 下载流程照旧（流式、`.part`、来源摘要校验、跨卷空间检查），只是落盘后**不启动**：按钮从「安装」变成「打开位置」，状态栏写「<名字> 是便携包，已保存到 Downloads」
+- 这个标记贯穿三处：卡片、详情页、下载中心，还有 `downloads.json` 快照——重启后恢复的任务不会突然变回"可安装"
+
+### 顺手把两个解析器抽出来共用
+
+Scoop 需要读 ZIP（`inflate.rs` 已经在）和一套分类词表（Chocolatey 已在用）。为了不让两个源互相引用，抽了两个模块：
+
+- `src/zip.rs`：中央目录 + 裸 deflate（从 `choco.rs` 搬出来，choco 改为 `use crate::zip::Zip`）
+- `src/classify.rs`：侧边栏词表与关键词规则（从 `choco.rs` 搬出来）。它带一条单测，断言每个标签都出现在 `app::CATEGORIES` 的 `aliases` 里——分类名写错不会报错，只会让那个分类页悄悄变空
+
+另外修了一个会静默丢包的问题：`extension()` 现在统一转小写。CDN 上 `.MSI` / `.Exe` 的写法都存在，按原样比较会整批漏掉。
+
+### 不占首屏，也不浪费一分钟探测
+
+- 货架走和 Chocolatey 一样的两阶段：缓存里的行先随目录一起铺开，快照在独立线程里刷新，到了再合并（`SHELF merged=326`），并用 `ShelfPrune` 摘掉新快照里已消失的条目
+- **这 330 条链接不进启动巡检**：它们来自几分钟前刚拉的快照，HEAD 探一遍要 80 秒（实测 326 条全部可用），等于花一分钟首屏时间去确认一件本来就知道的事。Scoop 行因此在 `repair_links` 里和联想行一样被跳过；真的失效了，点下载时的换源重试仍然兜底
+- 分类：清单没有标签，就按名字 + 描述匹配侧边栏词表，兜底「系统工具」
+
+### 验证
+
+- `SCOOP parsed manifests=1732 installable=334`、`SOURCE Scoop apps=334`、`SHELF merged=326`（8 条与已有源重名去重）、`DATA ok apps=1936`
+- 推荐页 7 个来源 chips 全部显示：`全部源 1936 / 联想 341 / 腾讯 395 / GitHub 115 / 微软商店 622 / Chocolatey 137 / Scoop 326`；设置页第 6 个开关
+- 便携包真机一次：`busybox-lean` 707 072 字节落盘，状态栏「busybox-lean 是便携包，已保存到 Downloads」，没有弹控制台
+- 修复 `tools/shot.py` 在 133% 缩放下只截到 1082×662 的老问题（未声明 DPI 感知，Windows 把窗口矩形虚拟化）：新增 `tools/shot_dpi.py`，同样的窗口截到完整 1409×863——之前几次"chip 被裁掉"其实是看错了截图
+- 172 tests / clippy / fmt 全绿
+
+### 已知限制
+
+Chocolatey 里指向"最新版"地址的包会漂移：`GoogleChrome` 的脚本记着 `checksum64 = aa958c31…`，而 Google 已经把 MSI 换成了 `e2203d4e…`。客户端按安全策略**拒收**这个文件并说明原因，而不是放行一个和来源记录对不上的安装包。这类行要等社区包重新发布才会恢复。
 
 ## 0.20.0：接入 Chocolatey 社区仓库（244 个包逐个验过才上架）
 
@@ -437,6 +496,7 @@ MSI 用 WiX v5 构建（`installer/allstore.wxs`，`tools/build_msi.ps1` 一条�
 | GitHub | Release 页 / REST API（0.10.0 新增） | 开源软件货架，121 款全部实测有 `.exe` / `.msi`，链接在点下载时才解析 |
 | 微软商店 WPM | `storeedgefd.dsx.mp.microsoft.com/v9.0/packageManifests/{id}`（可选） | 非打包 Win32 应用；目录只存 `ms:PRODUCTID`，点下载时才解析安装包与 SHA-256，MSIX/APPX 自动跳过 |
 | Chocolatey | `community.chocolatey.org/api/v2`（OData，0.20.0 新增） | 社区仓库里下载量最高的 320 个包；只有**验证过能装**的才上架，目录存 `choco:包名`，安装包地址与摘要从 `.nupkg` 的脚本里解析 |
+| Scoop | `ScoopInstaller/Main` 分支归档（0.21.0 新增） | 一个 1.16 MB 的 zip 里 1732 个 JSON 清单，自带厂商地址与 SHA-256；只有**单个文件 + 64 位十六进制摘要 + https + exe/msi** 的 334 条上架，其中 287 条是便携包（下载后只交文件，不执行） |
 | 自定义 | 任意 HTTPS JSON 数组 | 内网分发 / 自建目录，字段 `name` `version` `url` `size` `logo` `desc` `category`，可选 `hash` / `sha256`（64 位十六进制，落盘后校验）；`url` 也可写 `ms:PRODUCTID` |
 
 - 合并时按归一化名称去重（保留元数据更全的那条），实测 **联想 + 腾讯 + GitHub = 851 款应用**（联想 341 / 腾讯 395 / GitHub 115，重名的 6 款并入联想行），上一版单源为 246 款
@@ -452,7 +512,7 @@ MSI 用 WiX v5 构建（`installer/allstore.wxs`，`tools/build_msi.ps1` 一条�
 }
 ```
 
-**Scoop 社区源（可选，无需改客户端）**：`tools/convert_scoop.py` 把 Scoop 清单转换成上面的自定义源格式，分类映射到侧边栏已有词表，并原样保留清单里的 SHA-256。已生成 `dist/scoop-main.json`：**1714 款应用 / 549 KB，其中 1610 款带摘要**；把该文件托管到任意可直链的静态空间（GitHub Pages / Gitee Pages / 对象存储），在「设置 → 自定义源」填入 URL 即可。抽样 HEAD 探测 120 个下载地址，114 个可用（95%），其余多为已下架的版本。脚本也支持本地清单、多 bucket 与可选死链探测：
+**Scoop 社区源（0.21.0 起已内置，下面的转换器留作离线部署与其他 bucket）**：`tools/convert_scoop.py` 把 Scoop 清单转换成上面的自定义源格式，分类映射到侧边栏已有词表，并原样保留清单里的 SHA-256。已生成 `dist/scoop-main.json`：**1714 款应用 / 549 KB，其中 1610 款带摘要**；把该文件托管到任意可直链的静态空间（GitHub Pages / Gitee Pages / 对象存储），在「设置 → 自定义源」填入 URL 即可。抽样 HEAD 探测 120 个下载地址，114 个可用（95%），其余多为已下架的版本。脚本也支持本地清单、多 bucket 与可选死链探测：
 
 ```powershell
 python tools\convert_scoop.py --repo Main --repo Extras --out scoop.json

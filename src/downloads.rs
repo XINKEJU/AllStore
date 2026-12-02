@@ -172,6 +172,9 @@ pub struct DlTask {
     /// A dead third-party link was already replaced by a Lenovo one; a second
     /// failure is final so we never loop between sources.
     pub failover: bool,
+    /// A standalone tool rather than an installer (Scoop `bin` row). The file
+    /// is the deliverable: nothing is launched when it finishes.
+    pub portable: bool,
 }
 
 impl DlTask {
@@ -462,6 +465,24 @@ impl AppState {
     /// The install itself runs in a separate process; a successful return means
     /// it was *started*, and the normal UAC prompt may still be pending.
     pub fn install_task(&mut self, id: u64) {
+        // A portable package is finished the moment the file lands. Running it
+        // would flash a console and print help, so the primary action becomes
+        // "show me the file".
+        if let Some(t) = self
+            .downloads
+            .iter()
+            .find(|t| t.id == id && t.portable && t.state == DlState::Done)
+        {
+            let (name, path) = (t.name.clone(), t.path.clone());
+            self.status = match path {
+                Some(p) => {
+                    open_folder(&p);
+                    format!("{} 是便携包，已保存到 Downloads", name)
+                }
+                None => format!("{} 的下载文件已丢失，请重新获取", name),
+            };
+            return;
+        }
         let Some(t) = self.downloads.iter_mut().find(|t| t.id == id) else {
             return;
         };
@@ -527,6 +548,7 @@ impl AppState {
         url: &str,
         logo: Option<String>,
         hash: Option<String>,
+        portable: bool,
     ) -> u64 {
         if let Some(t) = self.downloads.iter_mut().rev().find(|t| {
             t.name == name
@@ -540,6 +562,7 @@ impl AppState {
             if hash.is_some() {
                 t.hash = hash;
             }
+            t.portable |= portable;
             return t.id;
         }
         self.next_dl_id += 1;
@@ -560,6 +583,7 @@ impl AppState {
             installing: false,
             cancel: Arc::new(AtomicBool::new(false)),
             failover: false,
+            portable,
         });
         id
     }
@@ -794,6 +818,7 @@ impl AppState {
                 total: t.total,
                 path: t.path.clone(),
                 error: t.error.clone(),
+                portable: t.portable,
             })
             .collect();
         persist::save(&snap);
@@ -858,6 +883,7 @@ impl AppState {
                 installing: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 failover: false,
+                portable: s.portable,
             });
             restored += 1;
         }
@@ -1657,11 +1683,20 @@ impl AppState {
                 }
                 DlState::Done => {
                     let busy = t.installing;
+                    // A portable package has nothing to install; the row keeps
+                    // the same button position but names what it really does.
+                    let label = if busy {
+                        "安装中…"
+                    } else if t.portable {
+                        "打开位置"
+                    } else {
+                        "安装"
+                    };
                     draw_button(
                         &mut self.gfx,
                         p,
                         primary,
-                        if busy { "安装中…" } else { "安装" },
+                        label,
                         true,
                         self.hover == Some((HIT_DL_INSTALL, i)),
                         busy,
@@ -1853,6 +1888,7 @@ mod tests {
             installing: false,
             cancel: Arc::new(AtomicBool::new(false)),
             failover: false,
+            portable: false,
         }
     }
 

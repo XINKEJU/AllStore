@@ -7,6 +7,7 @@ mod app;
 mod badge;
 mod catcache;
 mod choco;
+mod classify;
 mod contextmenu;
 mod downloads;
 mod fileicons;
@@ -20,6 +21,7 @@ mod model;
 mod msstore;
 mod net;
 mod persist;
+mod scoop;
 mod selfupdate;
 mod settings_ui;
 mod source;
@@ -27,6 +29,7 @@ mod store;
 mod toast;
 mod update;
 mod updates_ui;
+mod zip;
 
 use std::ffi::c_void;
 

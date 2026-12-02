@@ -34,6 +34,10 @@ pub struct TaskSnapshot {
     pub path: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// A standalone tool rather than an installer; a restored task must keep
+    /// opening the file instead of running it (see `downloads::install_task`).
+    #[serde(default)]
+    pub portable: bool,
 }
 
 /// A stable, textual form of `DlState` so a future state addition cannot make
@@ -217,6 +221,7 @@ mod tests {
             total: 4_194_304,
             path: None,
             error: None,
+            portable: false,
         }];
         let s = serde_json::to_string(&v).unwrap();
         let back: Vec<TaskSnapshot> = serde_json::from_str(&s).unwrap();

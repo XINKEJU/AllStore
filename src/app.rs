@@ -1802,8 +1802,10 @@ impl AppState {
                 .collect()
         };
         self.set_apps_opts(rows, &title, false);
+        // "新增 326 款（Scoop）" reads the same whether the source name is
+        // Chinese or ASCII; the old "款{}应用" ran the two together.
         self.status = format!(
-            "{}  ·  新增 {} 款{}应用  ·  共 {} 款",
+            "{}  ·  新增 {} 款（{}）  ·  共 {} 款",
             title,
             added,
             source,
@@ -2895,6 +2897,7 @@ impl AppState {
             &url,
             app.logo_url().map(str::to_string),
             app.hash.clone(),
+            app.portable,
         );
         self.start_task(id);
     }
@@ -2910,6 +2913,18 @@ impl AppState {
             Ok(_) => format!("已启动 {}", name),
             Err(e) => format!("无法启动 {}：{}  ·  可在详情页重新下载安装包", name, e),
         };
+    }
+
+    /// True when the card at `i` is a portable package (Scoop `bin` row): its
+    /// download is the deliverable, so the primary button opens the file
+    /// instead of running it.
+    fn card_portable(&self, i: usize) -> bool {
+        self.apps.get(i).is_some_and(|a| a.portable)
+    }
+
+    /// The same question for the row the detail page is showing.
+    fn detail_portable(&self) -> bool {
+        self.apps.get(self.detail_index).is_some_and(|a| a.portable)
     }
 
     fn cols(&self) -> usize {
@@ -4053,6 +4068,7 @@ impl AppState {
                     DlState::Downloading => format!("{}  ·  下载中", pct),
                     DlState::Queued => "等待下载…".into(),
                     DlState::Paused => format!("{}  ·  已暂停，点击继续", pct),
+                    DlState::Done if self.card_portable(i) => "已下载  ·  点击打开位置".into(),
                     DlState::Done => "已下载  ·  点击安装".into(),
                     DlState::Failed => self
                         .apps
@@ -4096,13 +4112,15 @@ impl AppState {
                     if info.outdated { p.accent } else { p.sub },
                 );
             } else {
-                self.gfx.text(
-                    "官方目录  ·  安全下载",
-                    Self::card_status_rect(card),
-                    11,
-                    false,
-                    p.sub,
-                );
+                // A portable package is delivered as a file, not installed;
+                // saying "安全下载" here would promise a step that never comes.
+                let caption = if self.card_portable(i) {
+                    "便携包  ·  保存到 Downloads"
+                } else {
+                    "官方目录  ·  安全下载"
+                };
+                self.gfx
+                    .text(caption, Self::card_status_rect(card), 11, false, p.sub);
             }
             let local = task.is_none().then(|| local_at(i)).flatten();
             let busy = task.is_some_and(|t| t.3);
@@ -4112,6 +4130,7 @@ impl AppState {
                 match task.map(|t| t.0) {
                     Some(DlState::Downloading | DlState::Queued) => "暂停",
                     Some(DlState::Paused) => "继续",
+                    Some(DlState::Done) if self.card_portable(i) => "打开位置",
                     Some(DlState::Done) => "安装",
                     Some(DlState::Failed | DlState::Canceled) => "重试",
                     None => match local {
@@ -4295,7 +4314,9 @@ impl AppState {
 
         let hint = Self::detail_progress_text_rect(w);
         if let Some((state, _frac, pct)) = &task {
-            let caption = if *state == DlState::Done {
+            let caption = if *state == DlState::Done && self.detail_portable() {
+                "已下载  ·  便携包，点击右侧打开所在文件夹".to_string()
+            } else if *state == DlState::Done {
                 "已下载  ·  点击「安装」运行安装包".to_string()
             } else {
                 format!("{}  ·  进度已同步到下载管理", pct)
@@ -4336,6 +4357,7 @@ impl AppState {
         let label = match task.as_ref().map(|t| t.0) {
             Some(DlState::Downloading | DlState::Queued) => "暂停",
             Some(DlState::Paused) => "继续下载",
+            Some(DlState::Done) if self.detail_portable() => "打开位置",
             Some(DlState::Done) => "安装",
             Some(DlState::Failed | DlState::Canceled) => "重试",
             None => match &local {
@@ -5505,8 +5527,10 @@ pub(crate) fn source_chips(
     // touch, and stays inside the 88 px hero card.
     let y0 = hero.top + 48.0;
     let y1 = y0 + 26.0;
+    // No fixed cap: the row stops at the available width below, so a seventh
+    // source shows up on a wide window instead of silently vanishing.
     let mut items: Vec<Option<String>> = vec![None];
-    items.extend(sources.iter().take(6).cloned().map(Some));
+    items.extend(sources.iter().cloned().map(Some));
     for (i, it) in items.iter().enumerate() {
         // The chip carries its own count: "联想 341" tells the user what the
         // filter is worth before they even click it.
@@ -5518,12 +5542,15 @@ pub(crate) fn source_chips(
             .chars()
             .map(|c| if c.is_ascii() { 6.6 } else { 11.2 })
             .sum();
-        let cw = (text_w + 20.0).max(56.0);
+        // Padding and gap are tight on purpose: six sources plus "全部源" have
+        // to fit on one row at the minimum window width, and a chip that falls
+        // off the end is a source the user cannot filter by at all.
+        let cw = (text_w + 14.0).max(52.0);
         if x + cw > right {
             break;
         }
         out.push((gfx::rect(x, y0, x + cw, y1), it.clone()));
-        x += cw + 8.0;
+        x += cw + 6.0;
     }
     out
 }
@@ -5625,6 +5652,45 @@ pub fn start_load(hwnd_usize: usize) {
                         h,
                         WM_APP_SHELF,
                         Payload::ShelfPrune(crate::choco::NAME.to_string(), rows),
+                    );
+                }
+            });
+        }
+        // Scoop needs no verification round: its manifests carry the vendor
+        // address and a SHA-256, so one 1.2 MB archive yields the shelf
+        // directly. It still refreshes on its own thread — a cold start should
+        // not wait for a download before the other five sources paint.
+        let scoop_on = !crate::source::load_settings()
+            .disabled
+            .iter()
+            .any(|d| d == crate::scoop::NAME);
+        if scoop_on && !crate::scoop::is_fresh() {
+            let h = hwnd_usize;
+            std::thread::spawn(move || {
+                let mut tick = |done: usize, total: usize| {
+                    if done == total || done.is_multiple_of(256) {
+                        post(
+                            h,
+                            WM_APP_STATUS,
+                            Payload::Status(format!("正在读取 Scoop 清单 {}/{}…", done, total)),
+                        );
+                    }
+                };
+                if let Ok(rows) = crate::scoop::refresh(&mut tick)
+                    && !rows.is_empty()
+                {
+                    // Merge first, then drop whatever the new snapshot no
+                    // longer carries — a manifest can disappear from the
+                    // bucket between two refreshes.
+                    post(
+                        h,
+                        WM_APP_SHELF,
+                        Payload::Shelf(crate::scoop::NAME.to_string(), rows.clone()),
+                    );
+                    post(
+                        h,
+                        WM_APP_SHELF,
+                        Payload::ShelfPrune(crate::scoop::NAME.to_string(), rows),
                     );
                 }
             });

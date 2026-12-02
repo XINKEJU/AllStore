@@ -24,7 +24,7 @@ use crate::source::{self, Theme};
 
 /// Built-in feeds in the order they are listed. The label comes from the
 /// settings file's display name, which is exactly what `disabled` stores.
-const BUILTIN: [(&str, &str); 5] = [
+const BUILTIN: [(&str, &str); 6] = [
     ("联想应用商店", source::LENOVO),
     ("腾讯软件中心", source::TENCENT),
     ("GitHub 开源软件", source::GITHUB),
@@ -34,6 +34,9 @@ const BUILTIN: [(&str, &str); 5] = [
     // Community-moderated packages; the installer always comes from the
     // vendor's own CDN, never from a mirror.
     ("Chocolatey 社区源", source::CHOCO),
+    // Plain JSON manifests with a vendor URL and a SHA-256 each; the portable
+    // ones are downloaded for you rather than installed.
+    ("Scoop 社区清单", source::SCOOP),
 ];
 
 const HEADER_H: f32 = 30.0;
@@ -443,7 +446,7 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             match rel.asset {
                 Some(url) => {
                     let name = format!("AllStore {}", rel.version);
-                    let id = st.new_download(&name, &url, None, rel.hash.clone());
+                    let id = st.new_download(&name, &url, None, rel.hash.clone(), false);
                     st.start_task(id);
                     st.status = format!("已把 AllStore {} 加入下载队列", rel.version);
                     st.mode = crate::app::Mode::Downloads;

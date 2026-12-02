@@ -1229,7 +1229,7 @@ impl AppState {
         let Some(u) = self.updates.get(i).cloned() else {
             return;
         };
-        let id = self.new_download(&u.name, &u.url, u.logo.clone(), u.hash.clone());
+        let id = self.new_download(&u.name, &u.url, u.logo.clone(), u.hash.clone(), false);
         self.start_task(id);
     }
 
@@ -1268,7 +1268,7 @@ impl AppState {
         }
         let mut ids: Vec<u64> = Vec::new();
         for (name, url, logo, hash) in items {
-            let id = self.new_download(&name, &url, logo, hash);
+            let id = self.new_download(&name, &url, logo, hash, false);
             if ids.contains(&id) {
                 continue;
             }

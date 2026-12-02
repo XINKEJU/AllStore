@@ -30,6 +30,9 @@ pub const STORE: &str = crate::store::NAME;
 /// but a row is only a package name: the installer itself is extracted from
 /// the package when the user asks for it (see `choco`).
 pub const CHOCO: &str = crate::choco::NAME;
+/// Scoop's main bucket. Its manifests carry the real vendor URL and a SHA-256,
+/// so rows point straight at the download and need no resolution step.
+pub const SCOOP: &str = crate::scoop::NAME;
 
 /// Where a lazy link (`gh:`, `ms:`, `choco:`) finally points.
 pub enum Lazy {
@@ -353,10 +356,12 @@ pub fn repair_links(token: &str, apps: &mut Vec<App>, note: &mut dyn FnMut(&str)
 
     // Lenovo links are minted per request, and lazy rows carry a promise
     // (`gh:owner/repo`, `ms:PRODUCTID`) rather than an address, so neither
-    // can be probed.
+    // can be probed. Scoop rows are skipped for the opposite reason: their
+    // address comes from a bucket snapshot fetched minutes ago, so probing 330
+    // of them would spend a minute of the first paint to learn nothing.
     let mut unknown: Vec<String> = Vec::new();
     for a in apps.iter() {
-        if a.origin() == LENOVO || a.is_lazy_link() {
+        if a.origin() == LENOVO || a.origin() == SCOOP || a.is_lazy_link() {
             continue;
         }
         let url = a.download_url();
@@ -379,6 +384,7 @@ pub fn repair_links(token: &str, apps: &mut Vec<App>, note: &mut dyn FnMut(&str)
     let mut unresolved: Vec<String> = Vec::new();
     for a in apps.iter() {
         if a.origin() == LENOVO
+            || a.origin() == SCOOP
             || a.is_lazy_link()
             || check.verdict(&a.download_url()) != Some(false)
         {
@@ -570,6 +576,9 @@ pub fn catalog(
     if on(CHOCO) {
         jobs.push(CHOCO.into());
     }
+    if on(SCOOP) {
+        jobs.push(SCOOP.into());
+    }
     for c in &settings.custom {
         if on(&c.name) {
             jobs.push(c.name.clone());
@@ -612,6 +621,10 @@ pub fn catalog(
                         // after a refresh warms it in the background and hands
                         // the rows over when they land (`app::merge_shelf`).
                         Ok(crate::choco::cached())
+                    } else if name == SCOOP {
+                        // Same two-phase shape: whatever is cached paints now,
+                        // the snapshot refresh lands as a shelf update.
+                        Ok(crate::scoop::cached())
                     } else {
                         match settings.custom.iter().find(|c| &c.name == name) {
                             Some(c) => custom(c),
@@ -649,7 +662,7 @@ pub fn catalog(
             }
             // A cold Store shelf is expected on the first run of the day: it
             // warms itself in the background, so it is not a warning.
-            Ok(_) if name == STORE || name == CHOCO => {}
+            Ok(_) if name == STORE || name == CHOCO || name == SCOOP => {}
             Ok(_) => warnings.push(format!("{} 源没有返回任何应用", name)),
             Err(e) => {
                 net::log(&format!("SOURCE {} FAIL {}", name, e));
@@ -872,6 +885,7 @@ fn tencent() -> Result<Vec<App>, String> {
                 source: Some(TENCENT.into()),
                 category: Some(label.to_string()),
                 hash: None,
+                portable: false,
             });
         }
     }
@@ -1281,6 +1295,7 @@ fn parse_custom(item: &serde_json::Value, source: &str) -> Option<App> {
             .or_else(|| item.get("sha256sum"))
             .and_then(|v| v.as_str())
             .and_then(crate::hash::normalize),
+        portable: false,
     })
 }
 
@@ -1527,6 +1542,7 @@ mod tests {
             desc: None,
             category: None,
             hash: None,
+            portable: false,
         }
     }
 

@@ -375,6 +375,34 @@ pub struct NavItem {
     pub glyph: char,
 }
 
+/// One wheel-notch glide: an ease-out from `start` covering `dist` DIPs over
+/// `dur` seconds. Exponential following was tried first and rejected: it
+/// always trails the accumulated target, so a fast spin left the list behind
+/// and kept creeping for ~250 ms after the wheel stopped — a laggy feel.
+/// A fixed-duration ease-out starts each notch at full speed, ends crisply,
+/// and is simply restarted from the current position when the next notch
+/// arrives, which keeps motion continuous while spinning.
+struct Glide {
+    start: f32,
+    dist: f32,
+    t0: Instant,
+    dur: f32,
+}
+
+impl Glide {
+    /// ~150 ms for one 40-DIP notch, scaled up (capped at 380 ms) when many
+    /// notches accumulate into one longer glide.
+    fn for_dist(start: f32, dist: f32) -> Self {
+        let dur = ((110.0 + dist.abs() * 1.1).clamp(110.0, 380.0)) / 1000.0;
+        Self {
+            start,
+            dist,
+            t0: Instant::now(),
+            dur,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Browse,
@@ -470,11 +498,14 @@ pub struct AppState {
     /// open a detail used to snap it back to the top, forcing a long re-scroll
     /// to find the row you were reading.
     saved_scroll: [i32; 6],
-    /// Fractional position and wheel target. The wheel only sets `scroll_target`;
-    /// the animation clock walks `scroll_frac` there so lists glide instead of
-    /// jumping a whole notch per event. Direct resets go through `set_scroll`.
+    /// Fractional position and wheel target. Touchpad deltas write
+    /// `scroll_frac` directly; wheel notches start a [`Glide`] that the
+    /// animation clock plays back. Direct resets go through `set_scroll`.
     scroll_frac: f32,
     scroll_target: f32,
+    /// Active wheel-notch glide, retargeted (restarted from the current
+    /// position) by every additional notch.
+    glide: Option<Glide>,
     /// (hit kind, index) of the control under the pointer.
     pub hover: Option<(u8, usize)>,
     /// Opacity of that hover tint, eased toward 1 while the pointer stays.
@@ -499,6 +530,8 @@ pub struct AppState {
     nav_scroll: f32,
     /// Where that scroll is heading; the clock eases the two apart.
     nav_scroll_target: f32,
+    /// Same glide treatment as the page, for the sidebar's wheel notches.
+    nav_glide: Option<Glide>,
     /// Clamp for `nav_scroll`, recomputed every frame from the real pane height.
     nav_scroll_max: f32,
     /// Set when the PNG decoder rejects the embedded icon, so the header stops
@@ -706,6 +739,7 @@ impl AppState {
             saved_scroll: [0; 6],
             scroll_frac: 0.0,
             scroll_target: 0.0,
+            glide: None,
             hover: None,
             hover_anim: Motion::new(0.0),
             hover_since: Instant::now(),
@@ -718,6 +752,7 @@ impl AppState {
             nav_pill_v: 0.0,
             nav_scroll: 0.0,
             nav_scroll_target: 0.0,
+            nav_glide: None,
             nav_scroll_max: 0.0,
             brand_icon_failed: false,
             nav_pill_vis: Motion::new(1.0),
@@ -1422,26 +1457,58 @@ impl AppState {
         live |= self.page_anim.step(dt);
         live |= self.entry_anim.step(dt);
         live |= self.status_anim.step(dt);
-        // Scroll walks toward the wheel target. The paint uses `scroll_frac`
-        // directly, so motion is sub-pixel: rounding to whole DIPs made every
-        // frame jump 2 device pixels at 200 % scaling and read as stutter.
-        let d = self.scroll_target - self.scroll_frac;
-        if d.abs() > 0.05 {
-            self.scroll_frac += d * (1.0 - (-dt * 18.0).exp());
+        // Wheel notches play back as a fixed-duration ease-out (see `Glide`).
+        // The paint uses `scroll_frac` directly, so motion is sub-pixel:
+        // rounding to whole DIPs made every frame jump 2 device pixels at
+        // 200 % scaling and read as stutter.
+        if let Some(g) = self.glide.take() {
+            let t = (g.t0.elapsed().as_secs_f32() / g.dur).min(1.0);
+            let p = 1.0 - (1.0 - t).powi(3);
+            self.scroll_frac = g.start + g.dist * p;
             self.scroll = self.scroll_frac.round() as i32;
+            if t >= 1.0 {
+                self.scroll_frac = g.start + g.dist;
+                self.scroll = self.scroll_frac.round() as i32;
+                self.scroll_target = self.scroll_frac;
+            } else {
+                self.glide = Some(g);
+            }
             live = true;
-        } else if self.scroll_frac != self.scroll_target {
-            self.scroll_frac = self.scroll_target;
-            self.scroll = self.scroll_target.round() as i32;
+        } else {
+            // Paging (Home/End/PageUp/PageDown) keeps the softer exponential
+            // follow: a long jump deserves a longer, gentler glide than a
+            // wheel notch.
+            let d = self.scroll_target - self.scroll_frac;
+            if d.abs() > 0.05 {
+                self.scroll_frac += d * (1.0 - (-dt * 18.0).exp());
+                self.scroll = self.scroll_frac.round() as i32;
+                live = true;
+            } else if self.scroll_frac != self.scroll_target {
+                self.scroll_frac = self.scroll_target;
+                self.scroll = self.scroll_target.round() as i32;
+            }
         }
-        // The sidebar glides on the same curve instead of teleporting by a
-        // whole row per wheel notch.
-        let nd = self.nav_scroll_target - self.nav_scroll;
-        if nd.abs() > 0.05 {
-            self.nav_scroll += nd * (1.0 - (-dt * 18.0).exp());
+        // The sidebar glides the same way instead of teleporting by a whole
+        // row per wheel notch.
+        if let Some(g) = self.nav_glide.take() {
+            let t = (g.t0.elapsed().as_secs_f32() / g.dur).min(1.0);
+            let p = 1.0 - (1.0 - t).powi(3);
+            self.nav_scroll = g.start + g.dist * p;
+            if t >= 1.0 {
+                self.nav_scroll = g.start + g.dist;
+                self.nav_scroll_target = self.nav_scroll;
+            } else {
+                self.nav_glide = Some(g);
+            }
             live = true;
-        } else if self.nav_scroll != self.nav_scroll_target {
-            self.nav_scroll = self.nav_scroll_target;
+        } else {
+            let nd = self.nav_scroll_target - self.nav_scroll;
+            if nd.abs() > 0.05 {
+                self.nav_scroll += nd * (1.0 - (-dt * 18.0).exp());
+                live = true;
+            } else if self.nav_scroll != self.nav_scroll_target {
+                self.nav_scroll = self.nav_scroll_target;
+            }
         }
         if !live {
             self.stop_anim();
@@ -1480,6 +1547,8 @@ impl AppState {
         self.scroll = v;
         self.scroll_frac = v as f32;
         self.scroll_target = v as f32;
+        self.glide = None;
+        self.nav_glide = None;
     }
 
     fn mode_slot(m: Mode) -> usize {
@@ -1538,6 +1607,9 @@ impl AppState {
     /// Home/End). Small wheel deltas go through `scroll_by` instead.
     fn scroll_to(&mut self, target: i32) {
         let max = self.max_scroll();
+        // Paging owns the exponential follow from here; a notch glide must
+        // not fight it for the same offset.
+        self.glide = None;
         self.scroll_target = (target as f32).clamp(0.0, max as f32);
         self.start_anim();
     }
@@ -1551,25 +1623,33 @@ impl AppState {
 
     /// Wheel scrolling splits by input device, because the two speak in
     /// different units:
+    ///
     /// * A precision touchpad (and free-spin wheels) streams many small
     ///   deltas. Those must follow 1:1 — any easing shows up as the list
     ///   trailing the finger. Sub-DIP deltas are kept, not rounded, so the
     ///   small per-message movements accumulate instead of collapsing to
-    ///   zero and then jumping a whole notch at once.
+    ///   zero and then jumping a whole notch at once. The hand has taken
+    ///   over, so any pending notch glide is cancelled.
     /// * A classic mouse notch arrives as ±WHEEL_DELTA (120). Snapping one
-    ///   notch per frame read as a jump; the notch instead accumulates into
-    ///   `scroll_target` and the animation clock glides there, so spinning
-    ///   fast builds one long smooth motion — the browser behaviour.
+    ///   notch per frame read as a jump, and an exponential follow read as
+    ///   lag; the notch instead plays a short fixed-duration ease-out that
+    ///   is restarted from the current position when the next notch arrives
+    ///   (see [`Glide`]) — the browser behaviour.
     fn scroll_by(&mut self, delta: f32, smooth: bool) {
         let max = self.max_scroll() as f32;
         if smooth {
+            self.glide = None;
             let v = (self.scroll_frac + delta).clamp(0.0, max);
             self.scroll_frac = v;
             self.scroll_target = v;
             self.scroll = v.round() as i32;
         } else {
             self.scroll_target = (self.scroll_target + delta).clamp(0.0, max);
-            self.start_anim();
+            let dist = self.scroll_target - self.scroll_frac;
+            if dist.abs() > 0.25 {
+                self.glide = Some(Glide::for_dist(self.scroll_frac, dist));
+                self.start_anim();
+            }
         }
     }
 
@@ -1585,6 +1665,9 @@ impl AppState {
         if self.nav_scroll_max <= 0.5 {
             return;
         }
+        // The sidebar follows its target exponentially from here; a wheel
+        // glide would fight the reposition.
+        self.nav_glide = None;
         let footer_top = self.height as f32 - STATUS_H - 40.0;
         let top = self.nav_y(i);
         let bottom = top + NAV_ROW_H;
@@ -1605,6 +1688,7 @@ impl AppState {
         self.nav.clear();
         self.nav_scroll = 0.0;
         self.nav_scroll_target = 0.0;
+        self.nav_glide = None;
         for (label, code, id, kind, group, glyph) in [
             ("推荐", "soft", "-1", NavKind::Browse, 0u8, NAV_GLYPH_HOME),
             ("我的软件", "", "", NavKind::Library, 1u8, NAV_GLYPH_LIBRARY),
@@ -3873,10 +3957,16 @@ impl AppState {
                     let v = (self.nav_scroll_target - step).clamp(0.0, self.nav_scroll_max);
                     self.nav_scroll_target = v;
                     if smooth {
-                        // Same contract as the content list: follow immediately.
+                        // Same contract as the content list: follow immediately,
+                        // and take over from any pending glide.
+                        self.nav_glide = None;
                         self.nav_scroll = v;
                     } else {
-                        self.start_anim();
+                        let dist = v - self.nav_scroll;
+                        if dist.abs() > 0.25 {
+                            self.nav_glide = Some(Glide::for_dist(self.nav_scroll, dist));
+                            self.start_anim();
+                        }
                     }
                     self.paint_now();
                     return Some(LRESULT(0));
@@ -4999,5 +5089,28 @@ mod tests {
             assert!(!AppState::delta_is_notch(smooth));
         }
         assert!(!AppState::delta_is_notch(0));
+    }
+
+    #[test]
+    fn glide_is_front_loaded_and_ends_exactly() {
+        // The lag complaint came from an exponential tail: motion kept
+        // creeping long after the wheel stopped. The ease-out must spend its
+        // budget early and land exactly on the target.
+        let g = Glide::for_dist(100.0, 40.0);
+        assert!(
+            (g.dur - 0.154).abs() < 0.01,
+            "one notch ≈ 150 ms, got {}",
+            g.dur
+        );
+        let at = |t: f32| {
+            let p = 1.0 - (1.0 - t / g.dur).powi(3);
+            g.start + g.dist * p
+        };
+        // Half the distance is covered in the first third of the time…
+        assert!(at(g.dur / 3.0) > g.start + g.dist * 0.5);
+        // …and the tail is short: the last third adds under a fifth.
+        assert!(at(g.dur * 2.0 / 3.0) > g.start + g.dist * 0.85);
+        let long = Glide::for_dist(0.0, 400.0);
+        assert!((long.dur - 0.38).abs() < 0.01, "long glides cap at 380 ms");
     }
 }

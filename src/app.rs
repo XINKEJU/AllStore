@@ -218,6 +218,18 @@ pub(crate) const NAV_GLYPH_CATEGORY: char = '\u{E71D}';
 /// Sidebar scroll step per wheel notch, in DIPs.
 const NAV_WHEEL_STEP: f32 = 54.0;
 
+/// Wheel momentum, in DIPs and seconds. Each notch adds a velocity impulse
+/// that friction bleeds off frame by frame, so the list coasts after the
+/// wheel stops and builds speed while spinning — the physics every browser
+/// and phone scroller uses. Sized so one notch coasts one notch of travel
+/// (~40 DIP at 60 fps integration).
+const WHEEL_FRICTION: f32 = 9.0;
+const WHEEL_NOTCH_IMPULSE: f32 = 400.0;
+/// Cap for a fast spin, so a wild flick coasts ~4 notches, not forever.
+const WHEEL_VEL_MAX: f32 = 1400.0;
+/// Below this speed the coast is over — stop the clock instead of creeping.
+const WHEEL_VEL_STOP: f32 = 6.0;
+
 /// The header logo is the real app icon, compiled into the binary (16 KB) so
 /// the window never depends on a file next to the exe.
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
@@ -375,13 +387,12 @@ pub struct NavItem {
     pub glyph: char,
 }
 
-/// One wheel-notch glide: an ease-out from `start` covering `dist` DIPs over
-/// `dur` seconds. Exponential following was tried first and rejected: it
-/// always trails the accumulated target, so a fast spin left the list behind
-/// and kept creeping for ~250 ms after the wheel stopped — a laggy feel.
-/// A fixed-duration ease-out starts each notch at full speed, ends crisply,
-/// and is simply restarted from the current position when the next notch
-/// arrives, which keeps motion continuous while spinning.
+/// A fixed-duration ease-out for the **sidebar's** wheel notches. The main
+/// list uses the momentum model (`coast_step`) instead; the sidebar is a
+/// short row picker where a crisp per-notch glide reads better than coasting.
+/// Exponential following was tried first and rejected: it always trails the
+/// accumulated target, so a fast spin left the list behind and kept creeping
+/// for ~250 ms after the wheel stopped — a laggy feel.
 struct Glide {
     start: f32,
     dist: f32,
@@ -390,8 +401,8 @@ struct Glide {
 }
 
 impl Glide {
-    /// ~150 ms for one 40-DIP notch, scaled up (capped at 380 ms) when many
-    /// notches accumulate into one longer glide.
+    /// ~150 ms for one 54-DIP sidebar notch, scaled up (capped at 380 ms)
+    /// when many notches accumulate into one longer glide.
     fn for_dist(start: f32, dist: f32) -> Self {
         let dur = ((110.0 + dist.abs() * 1.1).clamp(110.0, 380.0)) / 1000.0;
         Self {
@@ -499,13 +510,15 @@ pub struct AppState {
     /// to find the row you were reading.
     saved_scroll: [i32; 6],
     /// Fractional position and wheel target. Touchpad deltas write
-    /// `scroll_frac` directly; wheel notches start a [`Glide`] that the
-    /// animation clock plays back. Direct resets go through `set_scroll`.
+    /// `scroll_frac` directly; wheel notches add momentum (`wheel_vel`) that
+    /// the animation clock integrates frame by frame. Direct resets go
+    /// through `set_scroll`.
     scroll_frac: f32,
     scroll_target: f32,
-    /// Active wheel-notch glide, retargeted (restarted from the current
-    /// position) by every additional notch.
-    glide: Option<Glide>,
+    /// Coasting velocity from wheel notches, DIP/s (positive = scroll down).
+    /// Zeroed by touchpad input, paging, drags and page changes — the hand
+    /// always wins over inertia.
+    wheel_vel: f32,
     /// (hit kind, index) of the control under the pointer.
     pub hover: Option<(u8, usize)>,
     /// Opacity of that hover tint, eased toward 1 while the pointer stays.
@@ -739,7 +752,7 @@ impl AppState {
             saved_scroll: [0; 6],
             scroll_frac: 0.0,
             scroll_target: 0.0,
-            glide: None,
+            wheel_vel: 0.0,
             hover: None,
             hover_anim: Motion::new(0.0),
             hover_since: Instant::now(),
@@ -1457,22 +1470,19 @@ impl AppState {
         live |= self.page_anim.step(dt);
         live |= self.entry_anim.step(dt);
         live |= self.status_anim.step(dt);
-        // Wheel notches play back as a fixed-duration ease-out (see `Glide`).
+        // Wheel notches carry momentum: each notch adds a velocity impulse
+        // that friction bleeds off frame by frame (`coast_step`), so the
+        // list coasts after the wheel stops and builds speed while spinning.
         // The paint uses `scroll_frac` directly, so motion is sub-pixel:
         // rounding to whole DIPs made every frame jump 2 device pixels at
         // 200 % scaling and read as stutter.
-        if let Some(g) = self.glide.take() {
-            let t = (g.t0.elapsed().as_secs_f32() / g.dur).min(1.0);
-            let p = 1.0 - (1.0 - t).powi(3);
-            self.scroll_frac = g.start + g.dist * p;
-            self.scroll = self.scroll_frac.round() as i32;
-            if t >= 1.0 {
-                self.scroll_frac = g.start + g.dist;
-                self.scroll = self.scroll_frac.round() as i32;
-                self.scroll_target = self.scroll_frac;
-            } else {
-                self.glide = Some(g);
-            }
+        if self.wheel_vel != 0.0 {
+            let max = self.max_scroll() as f32;
+            let (p, v) = Self::coast_step(self.scroll_frac, self.wheel_vel, dt, max);
+            self.scroll_frac = p;
+            self.scroll = p.round() as i32;
+            self.wheel_vel = v;
+            self.scroll_target = p;
             live = true;
         } else {
             // Paging (Home/End/PageUp/PageDown) keeps the softer exponential
@@ -1547,7 +1557,7 @@ impl AppState {
         self.scroll = v;
         self.scroll_frac = v as f32;
         self.scroll_target = v as f32;
-        self.glide = None;
+        self.wheel_vel = 0.0;
         self.nav_glide = None;
     }
 
@@ -1607,9 +1617,9 @@ impl AppState {
     /// Home/End). Small wheel deltas go through `scroll_by` instead.
     fn scroll_to(&mut self, target: i32) {
         let max = self.max_scroll();
-        // Paging owns the exponential follow from here; a notch glide must
+        // Paging owns the exponential follow from here; wheel momentum must
         // not fight it for the same offset.
-        self.glide = None;
+        self.wheel_vel = 0.0;
         self.scroll_target = (target as f32).clamp(0.0, max as f32);
         self.start_anim();
     }
@@ -1629,28 +1639,41 @@ impl AppState {
     ///   trailing the finger. Sub-DIP deltas are kept, not rounded, so the
     ///   small per-message movements accumulate instead of collapsing to
     ///   zero and then jumping a whole notch at once. The hand has taken
-    ///   over, so any pending notch glide is cancelled.
+    ///   over, so pending momentum is cancelled.
     /// * A classic mouse notch arrives as ±WHEEL_DELTA (120). Snapping one
-    ///   notch per frame read as a jump, and an exponential follow read as
-    ///   lag; the notch instead plays a short fixed-duration ease-out that
-    ///   is restarted from the current position when the next notch arrives
-    ///   (see [`Glide`]) — the browser behaviour.
+    ///   notch per frame read as a jump, a fixed ease-out read as dead; the
+    ///   notch instead adds a velocity impulse that friction bleeds off, so
+    ///   the list coasts to a stop and fast spins build speed — the physics
+    ///   every browser and phone scroller uses.
     fn scroll_by(&mut self, delta: f32, smooth: bool) {
         let max = self.max_scroll() as f32;
         if smooth {
-            self.glide = None;
+            self.wheel_vel = 0.0;
             let v = (self.scroll_frac + delta).clamp(0.0, max);
             self.scroll_frac = v;
             self.scroll_target = v;
             self.scroll = v.round() as i32;
         } else {
             self.scroll_target = (self.scroll_target + delta).clamp(0.0, max);
-            let dist = self.scroll_target - self.scroll_frac;
-            if dist.abs() > 0.25 {
-                self.glide = Some(Glide::for_dist(self.scroll_frac, dist));
-                self.start_anim();
+            let s = delta.signum();
+            // Reverse input kills the momentum instead of fighting it.
+            if self.wheel_vel != 0.0 && self.wheel_vel.signum() != s {
+                self.wheel_vel = 0.0;
             }
+            self.wheel_vel =
+                (self.wheel_vel + WHEEL_NOTCH_IMPULSE * s).clamp(-WHEEL_VEL_MAX, WHEEL_VEL_MAX);
+            self.start_anim();
         }
+    }
+
+    /// One frame of inertial coasting: friction decays the velocity, the
+    /// position advances, and the motion ends when the speed drops below
+    /// `WHEEL_VEL_STOP` or the list hits either end (no bounce).
+    fn coast_step(pos: f32, vel: f32, dt: f32, max: f32) -> (f32, f32) {
+        let vel = vel * (-WHEEL_FRICTION * dt).exp();
+        let pos = (pos + vel * dt).clamp(0.0, max);
+        let stopped = vel.abs() < WHEEL_VEL_STOP || pos <= 0.0 || pos >= max;
+        (pos, if stopped { 0.0 } else { vel })
     }
 
     /// Retarget the selection pill; called whenever the active row changes.
@@ -5092,14 +5115,14 @@ mod tests {
     }
 
     #[test]
-    fn glide_is_front_loaded_and_ends_exactly() {
+    fn sidebar_glide_is_front_loaded_and_ends_exactly() {
         // The lag complaint came from an exponential tail: motion kept
         // creeping long after the wheel stopped. The ease-out must spend its
         // budget early and land exactly on the target.
-        let g = Glide::for_dist(100.0, 40.0);
+        let g = Glide::for_dist(100.0, 54.0);
         assert!(
-            (g.dur - 0.154).abs() < 0.01,
-            "one notch ≈ 150 ms, got {}",
+            (g.dur - 0.169).abs() < 0.01,
+            "one sidebar notch ≈ 170 ms, got {}",
             g.dur
         );
         let at = |t: f32| {
@@ -5112,5 +5135,46 @@ mod tests {
         assert!(at(g.dur * 2.0 / 3.0) > g.start + g.dist * 0.85);
         let long = Glide::for_dist(0.0, 400.0);
         assert!((long.dur - 0.38).abs() < 0.01, "long glides cap at 380 ms");
+    }
+
+    #[test]
+    fn one_notch_coasts_about_one_notch_of_travel() {
+        // Momentum sizing: the impulse over friction is the total coasting
+        // distance, and it must land on one notch (~40 DIP) — otherwise a
+        // single spin either barely moves or overshoots wildly.
+        let mut pos = 100.0;
+        let mut vel = WHEEL_NOTCH_IMPULSE;
+        let dt = 1.0 / 60.0;
+        let mut steps = 0;
+        while vel != 0.0 && steps < 600 {
+            (pos, vel) = AppState::coast_step(pos, vel, dt, 10_000.0);
+            steps += 1;
+        }
+        let dist = pos - 100.0;
+        assert!(
+            (dist - 40.0).abs() < 1.5,
+            "coast {} DIP, expected ~40",
+            dist
+        );
+        assert!((steps as f32 * dt) < 1.0, "coast must end within a second");
+    }
+
+    #[test]
+    fn momentum_dies_at_the_list_bounds() {
+        // No bounce: reaching either end zeroes the velocity right away.
+        let dt = 1.0 / 60.0;
+        let (mut pos, mut vel) = (5.0, -WHEEL_VEL_MAX);
+        while vel != 0.0 {
+            (pos, vel) = AppState::coast_step(pos, vel, dt, 100.0);
+        }
+        assert_eq!(pos, 0.0);
+        let (mut pos, mut vel) = (95.0, WHEEL_VEL_MAX);
+        while vel != 0.0 {
+            (pos, vel) = AppState::coast_step(pos, vel, dt, 100.0);
+        }
+        assert_eq!(pos, 100.0);
+        // Mid-list coasting keeps the residual velocity until it decays.
+        let (pos, vel) = AppState::coast_step(50.0, 300.0, dt, 100.0);
+        assert!(pos > 50.0 && vel > 0.0);
     }
 }

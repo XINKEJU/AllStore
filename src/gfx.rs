@@ -49,6 +49,13 @@ impl Color {
     }
 }
 
+/// Quantise a channel to 1/64 before using it as a brush cache key. Hover
+/// easing produces a continuous stream of colours; without this the cache
+/// would mint a new GPU object almost every frame.
+pub(crate) fn quantize_channel(v: f32) -> f32 {
+    (v.clamp(0.0, 1.0) * 64.0).round() / 64.0
+}
+
 impl Palette {
     fn all(self) -> [Color; 17] {
         [
@@ -241,6 +248,8 @@ pub struct Gfx {
     pub phys_w: u32,
     pub phys_h: u32,
     dark: bool,
+    /// Set by `recreate()` so the app can re-queue logos after a device loss.
+    device_reset: bool,
 }
 
 impl Gfx {
@@ -304,6 +313,7 @@ impl Gfx {
                 phys_w: width,
                 phys_h: height,
                 dark,
+                device_reset: false,
             })
         }
     }
@@ -344,7 +354,15 @@ impl Gfx {
             self.icons.clear();
             self.icon_order.clear();
             self.layouts.clear();
+            self.device_reset = true;
         }
+    }
+
+    /// True once since the last frame if GPU resources were rebuilt. The
+    /// caller re-queues icons; without that, a driver reset or RDP reconnect
+    /// leaves every logo as a letter placeholder until the user scrolls.
+    pub fn take_device_reset(&mut self) -> bool {
+        std::mem::take(&mut self.device_reset)
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -414,8 +432,12 @@ impl Gfx {
     /// cached. Channel values are quantised to 1/64 so an easing animation
     /// does not mint a new GPU brush on every single frame.
     fn brush(&self, c: Color) -> Option<ID2D1SolidColorBrush> {
-        let q = |v: f32| (v.clamp(0.0, 1.0) * 64.0).round() / 64.0;
-        let c = Color(q(c.0), q(c.1), q(c.2), q(c.3));
+        let c = Color(
+            quantize_channel(c.0),
+            quantize_channel(c.1),
+            quantize_channel(c.2),
+            quantize_channel(c.3),
+        );
         if let Some(b) = self.brushes.borrow().get(&c.key()) {
             return Some(b.clone());
         }
@@ -579,6 +601,18 @@ impl Gfx {
     }
 
     fn gradient(&self, top: Color, bottom: Color) -> Option<ID2D1LinearGradientBrush> {
+        let top = Color(
+            quantize_channel(top.0),
+            quantize_channel(top.1),
+            quantize_channel(top.2),
+            quantize_channel(top.3),
+        );
+        let bottom = Color(
+            quantize_channel(bottom.0),
+            quantize_channel(bottom.1),
+            quantize_channel(bottom.2),
+            quantize_channel(bottom.3),
+        );
         let key = (top.key(), bottom.key());
         if let Some(g) = self.gradients.borrow().get(&key) {
             return Some(g.clone());
@@ -606,7 +640,13 @@ impl Gfx {
                 .rt
                 .CreateLinearGradientBrush(&props, None, &coll)
                 .ok()?;
-            self.gradients.borrow_mut().insert(key, brush.clone());
+            let mut map = self.gradients.borrow_mut();
+            // Palette gradients are re-created on demand, so a hard reset is
+            // safe and keeps long hover sessions from growing without bound.
+            if map.len() >= 256 {
+                map.clear();
+            }
+            map.insert(key, brush.clone());
             Some(brush)
         }
     }
@@ -1072,6 +1112,16 @@ mod tests {
         let (x, y) = (luminance(a), luminance(b));
         let (hi, lo) = if x > y { (x, y) } else { (y, x) };
         (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn channel_quantization_collapses_easing_steps() {
+        assert_eq!(
+            super::quantize_channel(0.5001),
+            super::quantize_channel(0.5078)
+        );
+        assert_eq!(super::quantize_channel(-1.0), 0.0);
+        assert_eq!(super::quantize_channel(2.0), 1.0);
     }
 
     /// Every screen puts body text on a card and labels on accent fills

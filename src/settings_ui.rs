@@ -282,8 +282,12 @@ pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> 
         return Some((HIT_SET_DIR_RESET, 0));
     }
     for (i, r) in l.conc_chips.iter().enumerate() {
-        if in_rect(x, y, *r) {
-            return Some((HIT_SET_CONCURRENCY, CONCURRENCY[i]));
+        // The renderer already guards this lookup; hit testing must too, or a
+        // future extra chip would index out of bounds in an abort build.
+        if in_rect(x, y, *r)
+            && let Some(&v) = CONCURRENCY.get(i)
+        {
+            return Some((HIT_SET_CONCURRENCY, v));
         }
     }
     for (i, r) in l.theme_chips.iter().enumerate() {
@@ -384,6 +388,7 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             if on {
                 reload_catalog(st);
             } else {
+                st.drop_disabled_sources();
                 st.invalidate();
             }
         }

@@ -7,7 +7,7 @@
 //!
 //! Nothing about the local machine is transmitted: this is a local cache only.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -79,17 +79,26 @@ fn path() -> Option<PathBuf> {
     Some(PathBuf::from(base).join("AllStore").join("downloads.json"))
 }
 
+/// Write-temp-then-rename: a crash mid-save must not leave a truncated cache.
+/// Shared by every JSON cache under `%LOCALAPPDATA%\AllStore`.
+pub fn atomic_write(path: &Path, s: &str) -> bool {
+    if let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_err()
+    {
+        return false;
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, s).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    std::fs::rename(&tmp, path).is_ok()
+}
+
 pub fn save(tasks: &[TaskSnapshot]) {
     let Some(p) = path() else { return };
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     if let Ok(s) = serde_json::to_string_pretty(tasks) {
-        // Write-temp-then-rename: a crash mid-save must not corrupt the file.
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, s).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
+        let _ = atomic_write(&p, &s);
     }
 }
 
@@ -210,6 +219,21 @@ mod tests {
         assert_eq!(back[0].done, 1_048_576);
         assert_eq!(back[0].state, SavedState::Paused);
         assert_eq!(back[0].hash.as_deref(), Some("a".repeat(64).as_str()));
+    }
+
+    #[test]
+    fn atomic_write_replaces_an_existing_cache_without_a_temp_file() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("allstore-atomic-{unique}"));
+        let p = dir.join("cache.json");
+        assert!(super::atomic_write(&p, "old"));
+        assert!(super::atomic_write(&p, "new"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert!(!p.with_extension("json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

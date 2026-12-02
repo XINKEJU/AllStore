@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ITaskbarList3;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::GUID;
@@ -302,6 +303,9 @@ pub const HIT_TOP_UPDATES: u8 = 44;
 pub const HIT_SET_GEAR: u8 = 45;
 /// Retry the initial catalog fetch from the failure empty-state card.
 pub const HIT_RETRY_CATALOG: u8 = 46;
+/// The thin scroll indicator is a real control: click the track to jump,
+/// drag the thumb to scroll continuously.
+pub const HIT_SCROLL_BAR: u8 = 47;
 
 pub enum Payload {
     /// (result, epoch) — a settings change re-aggregates the catalog, so an
@@ -479,6 +483,12 @@ pub struct AppState {
     /// so they do not flash while the cursor merely crosses a button.
     hover_since: Instant,
     tooltip_text: Option<String>,
+    /// Scrollbar geometry from the last painted frame, shared with hit testing.
+    scroll_max: i32,
+    scroll_drag: Option<f32>,
+    /// Measured detail text is expensive; it only changes with the row,
+    /// remote description, width or local inventory snapshot.
+    detail_layout_cache: Option<((usize, u64, u32), DetailLayout)>,
     /// Staggered entry of the cards on a newly opened page (0 → 1).
     pub entry_anim: Motion,
     /// Y of the sliding sidebar selection pill, plus its spring velocity.
@@ -636,6 +646,7 @@ pub(crate) fn draw_button(
 
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct DetailLayout {
     intro: String,
     intro_h: f32,
@@ -699,6 +710,9 @@ impl AppState {
             hover_anim: Motion::new(0.0),
             hover_since: Instant::now(),
             tooltip_text: None,
+            scroll_max: 0,
+            scroll_drag: None,
+            detail_layout_cache: None,
             entry_anim: Motion::new(1.0),
             nav_pill: Motion::new(0.0),
             nav_pill_v: 0.0,
@@ -803,6 +817,10 @@ impl AppState {
             state.home = c.apps.clone();
             state.load_nav(&c.classes);
             state.set_apps(c.apps, "推荐应用");
+            // `set_apps` resets the offset; the cached list is exactly the
+            // layout the user left, so restore their row before first paint.
+            let max = state.max_scroll();
+            state.set_scroll(state.saved_scroll[0].clamp(0, max));
             state.status = format!("本地缓存（{}）· 共 {} 款应用 · 正在后台刷新…", age, n);
             CACHE_WARM.store(true, Ordering::Relaxed);
         }
@@ -1272,6 +1290,34 @@ impl AppState {
         self.set_scroll(v);
     }
 
+    /// A source switched off in Settings disappears from the current session
+    /// too. Without this the chip and its cards stayed until the next restart,
+    /// even though the network fetch already respected the setting.
+    pub(crate) fn drop_disabled_sources(&mut self) {
+        let disabled = self.settings.disabled.clone();
+        if disabled.is_empty() {
+            return;
+        }
+        let keep = |a: &App| !disabled.iter().any(|d| d == a.origin());
+        self.catalog_all.retain(keep);
+        self.home.retain(keep);
+        self.update_catalog.retain(keep);
+        if self
+            .source_filter
+            .as_ref()
+            .is_some_and(|f| disabled.contains(f))
+        {
+            self.source_filter = None;
+        }
+        self.recompute_sources();
+        self.apply_source_filter();
+        if self.search_preview {
+            self.preview_search();
+        }
+        self.queue_icons();
+        self.invalidate();
+    }
+
     pub(crate) fn set_source_filter(&mut self, filter: Option<String>) {
         let changed = self.source_filter != filter;
         self.source_filter = filter;
@@ -1562,7 +1608,9 @@ impl AppState {
             if g.code != "soft" {
                 continue;
             }
-            for c in g.list.iter().take(12) {
+            // The sidebar scrolls, so keep every category the source provides.
+            // A hard cap used to hide later groups with no way to reach them.
+            for c in &g.list {
                 if c.name == "全部" {
                     continue;
                 }
@@ -2059,11 +2107,23 @@ impl AppState {
         }
     }
 
+    /// Call whenever the description or the local install state changes, so
+    /// the cached measured layout cannot show a stale "本机状态".
+    pub(crate) fn invalidate_detail_layout(&mut self) {
+        self.detail_layout_cache = None;
+    }
+
     /// Build the detail body using **measured** DirectWrite heights. The old
     /// code pre-wrapped with estimated character widths and reserved 21 px per
     /// line; when the real font wrapped differently, the extra lines painted
     /// straight over the next section heading.
     fn detail_layout(&mut self, w: f32) -> DetailLayout {
+        let key = (self.detail_index, self.detail_epoch, w.to_bits());
+        if let Some((cached_key, layout)) = &self.detail_layout_cache
+            && *cached_key == key
+        {
+            return layout.clone();
+        }
         let (body, wn, info) = {
             let a = self.apps.get(self.detail_index);
             let d = self.detail_extra.as_ref();
@@ -2142,14 +2202,16 @@ impl AppState {
             + 34.0
             + info.len() as f32 * 28.0
             + 56.0;
-        DetailLayout {
+        let layout = DetailLayout {
             intro: body,
             intro_h,
             whats_new: wn,
             whats_new_h,
             info,
             total_h,
-        }
+        };
+        self.detail_layout_cache = Some((key, layout.clone()));
+        layout
     }
 
     fn max_scroll(&mut self) -> i32 {
@@ -2174,23 +2236,32 @@ impl AppState {
         }
     }
 
+    /// Scrollbar geometry, shared by painting and hit testing so the thumb
+    /// the user sees is exactly the thumb that responds to the mouse.
+    fn scrollbar_geometry(w: f32, h: f32, max: f32, scroll: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+        let top = TOP_H + 14.0;
+        let track_h = (h - STATUS_H - 16.0 - top).max(20.0);
+        let thumb_h = (track_h * track_h / (track_h + max)).max(32.0).min(track_h);
+        let t = (scroll / max).clamp(0.0, 1.0);
+        let ty = top + (track_h - thumb_h) * t;
+        (
+            gfx::rect(w - 14.0, top, w - 2.0, top + track_h),
+            gfx::rect(w - 10.0, ty, w - 6.0, ty + thumb_h),
+        )
+    }
+
     /// A thin, always-visible scroll indicator on every scrollable page.
     fn draw_scrollbar(&mut self, w: f32, h: f32) {
-        let max = self.max_scroll() as f32;
-        if max <= 0.0 {
+        let max = self.max_scroll();
+        self.scroll_max = max;
+        if max <= 0 {
             return;
         }
         let p = self.gfx.pal;
-        let top = TOP_H + 14.0;
-        let track_h = (h - STATUS_H - 16.0 - top).max(20.0);
-        let thumb_h = (track_h * track_h / (track_h + max)).max(32.0);
-        let t = (self.scroll_px() / max).clamp(0.0, 1.0);
-        let ty = top + (track_h - thumb_h) * t;
-        self.gfx.round(
-            gfx::rect(w - 10.0, ty, w - 6.0, ty + thumb_h),
-            2.0,
-            p.subtle,
-        );
+        let (_, thumb) = Self::scrollbar_geometry(w, h, max as f32, self.scroll_px());
+        let active = self.hover == Some((HIT_SCROLL_BAR, 0)) || self.scroll_drag.is_some();
+        self.gfx
+            .round(thumb, 2.0, if active { p.accent } else { p.subtle });
     }
 
     // -----------------------------------------------------------------------
@@ -2326,8 +2397,12 @@ impl AppState {
                 p.text,
             );
         }
-        // Present also recovers from a lost D2D device.
+        // Present also recovers from a lost D2D device. Its bitmap cache is
+        // cleared by the rebuild, so re-queue logos before the next frame.
         self.gfx.present();
+        if self.gfx.take_device_reset() {
+            self.queue_icons();
+        }
     }
 
     fn status_dl_rect(w: f32, h: f32) -> D2D_RECT_F {
@@ -2493,10 +2568,8 @@ impl AppState {
         self.nav_scroll = self.nav_scroll.clamp(0.0, self.nav_scroll_max);
         self.nav_scroll_target = self.nav_scroll_target.clamp(0.0, self.nav_scroll_max);
         self.gfx.push_clip(gfx::rect(0.0, TOP_H, NAV_W, footer_top));
-        let rects: Vec<D2D_RECT_F> = (0..self.nav.len()).map(|i| self.nav_rect(i)).collect();
-        let labels: Vec<String> = self.nav.iter().map(|n| n.label.clone()).collect();
-        let groups: Vec<u8> = self.nav.iter().map(|n| n.group).collect();
-        let glyphs: Vec<char> = self.nav.iter().map(|n| n.glyph).collect();
+        // Read rows by index instead of cloning every label into four
+        // temporary vectors on each animation frame.
         // Utility pages are not part of the list any more, so no row may stay
         // highlighted while one of them is open.
         let utility = matches!(self.mode, Mode::Updates | Mode::Downloads | Mode::Settings);
@@ -2516,14 +2589,15 @@ impl AppState {
         }
         let mut prev_group = u8::MAX;
         for i in 0..self.nav.len() {
-            let r = rects[i];
+            let r = self.nav_rect(i);
             if r.top > footer_top {
                 break;
             }
-            if groups[i] != prev_group {
-                prev_group = groups[i];
+            let group = self.nav[i].group;
+            if group != prev_group {
+                prev_group = group;
                 self.gfx.text(
-                    Self::group_title(groups[i]),
+                    Self::group_title(group),
                     gfx::rect(22.0, r.top - 24.0, NAV_W - 16.0, r.top - 6.0),
                     10,
                     true,
@@ -2547,7 +2621,7 @@ impl AppState {
                 r.top + (NAV_ITEM_H + 18.0) * 0.5,
             );
             self.gfx.icon(
-                glyphs[i],
+                self.nav[i].glyph,
                 icon_box,
                 15,
                 if hot {
@@ -2557,7 +2631,7 @@ impl AppState {
                 },
             );
             self.gfx.text(
-                &labels[i],
+                &self.nav[i].label,
                 gfx::rect(48.0, r.top, r.right - 10.0, r.bottom),
                 13,
                 true,
@@ -2753,16 +2827,28 @@ impl AppState {
         // `inventory.status` normalizes the store name and linearly walks the
         // installed snapshot, so doing it for all ~850 rows every frame burned
         // millions of string comparisons per second for ~20 on-screen cards.
-        // The vectors stay catalog-length so callers keep indexing by `i`.
+        // Only the visible slice is stored: allocating two catalog-length
+        // vectors of Options every frame cost more than the lookup it saved
+        // once the catalog passed 800 rows.
         let (lo, hi) = self.visible_card_range(self.apps.len());
-        let mut states: Vec<Option<(DlState, f32, String)>> = vec![None; self.apps.len()];
-        let mut local_states: Vec<Option<InstalledApp>> = vec![None; self.apps.len()];
+        let width = hi.saturating_sub(lo);
+        let mut states: Vec<Option<(DlState, f32, String, bool)>> = vec![None; width];
+        let mut local_states: Vec<Option<InstalledApp>> = vec![None; width];
         for (i, a) in self.apps.iter().enumerate().take(hi).skip(lo) {
-            states[i] = self
+            let slot = i - lo;
+            states[slot] = self
                 .task_for(&a.name)
-                .map(|t| (t.state, t.frac(), t.percent()));
-            local_states[i] = self.inventory.status(&a.name, a.version.as_deref());
+                .map(|t| (t.state, t.frac(), t.percent(), t.installing));
+            local_states[slot] = self.inventory.status(&a.name, a.version.as_deref());
         }
+        let state_at = |i: usize| -> Option<&(DlState, f32, String, bool)> {
+            states.get(i.checked_sub(lo)?).and_then(|x| x.as_ref())
+        };
+        let local_at = |i: usize| -> Option<&InstalledApp> {
+            local_states
+                .get(i.checked_sub(lo)?)
+                .and_then(|x| x.as_ref())
+        };
 
         // The banner above the grid is fixed, so the grid is clipped to its own
         // band. Without this a card scrolled up *over* the banner and was then
@@ -2886,8 +2972,8 @@ impl AppState {
             );
 
             let ir = Self::install_rect(card);
-            let task = states.get(i).and_then(|x| x.as_ref());
-            if let Some((state, frac, pct)) = task {
+            let task = state_at(i);
+            if let Some((state, frac, pct, _)) = task {
                 downloads::progress_bar(
                     &mut self.gfx,
                     p,
@@ -2927,7 +3013,7 @@ impl AppState {
                         p.sub
                     },
                 );
-            } else if let Some(info) = local_states.get(i).and_then(|x| x.as_ref()) {
+            } else if let Some(info) = local_at(i) {
                 let version = if info.version.is_empty() {
                     String::new()
                 } else {
@@ -2954,15 +3040,8 @@ impl AppState {
                     p.sub,
                 );
             }
-            let local = task
-                .is_none()
-                .then(|| local_states.get(i).and_then(|x| x.as_ref()))
-                .flatten();
-            let busy = self
-                .apps
-                .get(i)
-                .and_then(|a| self.task_for(&a.name))
-                .is_some_and(|t| t.installing);
+            let local = task.is_none().then(|| local_at(i)).flatten();
+            let busy = task.is_some_and(|t| t.3);
             let label = if busy {
                 "安装中…"
             } else {
@@ -3346,6 +3425,13 @@ impl AppState {
             }
             return None;
         }
+        if self.scroll_max > 0 && x >= w - 16.0 {
+            let (track, _) =
+                Self::scrollbar_geometry(w, h, self.scroll_max as f32, self.scroll_px());
+            if in_rect(x, y, track) {
+                return Some((HIT_SCROLL_BAR, 0));
+            }
+        }
         match self.mode {
             Mode::Detail => {
                 if in_rect(x, y, Self::back_rect()) {
@@ -3415,6 +3501,26 @@ impl AppState {
 
     fn hit(&mut self, x: f32, y: f32) {
         let target = self.hit_test(x, y);
+        if target == Some((HIT_SCROLL_BAR, 0)) {
+            let w = self.width as f32;
+            let h = self.height as f32;
+            let (track, thumb) =
+                Self::scrollbar_geometry(w, h, self.scroll_max as f32, self.scroll_px());
+            if y >= thumb.top && y <= thumb.bottom {
+                // Grab the thumb at the exact point under the pointer; the
+                // next MOUSEMOVE must not make it jump by half its height.
+                self.scroll_drag = Some(y - thumb.top);
+            } else {
+                let per_px = self.scroll_max as f32 / (track.bottom - track.top).max(1.0);
+                let page = (thumb.bottom - thumb.top) * 0.8 * per_px;
+                self.scroll_by(if y < thumb.top { -page } else { page });
+                self.invalidate();
+            }
+            unsafe {
+                let _ = SetCapture(self.hwnd);
+            }
+            return;
+        }
         if self.mode == Mode::Settings {
             // Only the page's own widgets are consumed here; nav, status bar and
             // header hits fall through to the shared handling below so leaving
@@ -3680,6 +3786,15 @@ impl AppState {
                 self.hit(x, y);
                 Some(LRESULT(0))
             }
+            WM_LBUTTONUP => {
+                if self.scroll_drag.take().is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    self.invalidate();
+                }
+                Some(LRESULT(0))
+            }
             WM_RBUTTONDOWN => {
                 let s = self.gfx.scale.max(0.5);
                 let x = ((lparam.0 as u32) & 0xFFFF) as i16 as f32 / s;
@@ -3691,6 +3806,17 @@ impl AppState {
                 let s = self.gfx.scale.max(0.5);
                 let x = ((lparam.0 as u32) & 0xFFFF) as i16 as f32 / s;
                 let y = (((lparam.0 as u32) >> 16) & 0xFFFF) as i16 as f32 / s;
+                if let Some(grab) = self.scroll_drag {
+                    let w = self.width as f32;
+                    let h = self.height as f32;
+                    let max = self.scroll_max as f32;
+                    let (track, thumb) = Self::scrollbar_geometry(w, h, max, self.scroll_px());
+                    let travel = (track.bottom - track.top - (thumb.bottom - thumb.top)).max(1.0);
+                    let requested = (y - grab - track.top).clamp(0.0, travel);
+                    self.set_scroll((requested / travel * max).round() as i32);
+                    self.invalidate();
+                    return Some(LRESULT(0));
+                }
                 let hover = self.hit_test(x, y);
                 if hover != self.hover {
                     self.hover = hover;
@@ -3936,6 +4062,14 @@ impl AppState {
                     self.active_nav == 0 && self.mode == Mode::Browse && self.search.is_empty();
                 if on_home {
                     self.set_apps(apps, "推荐应用");
+                    // Cold start without a cache: this is the first real list.
+                    // On a warm start the cache already restored the offset;
+                    // the user may have scrolled since, so leave it alone.
+                    if !CACHE_WARM.load(Ordering::Relaxed) {
+                        let max = self.max_scroll();
+                        let saved = self.saved_scroll[0];
+                        self.set_scroll(saved.clamp(0, max));
+                    }
                 } else if self.search_preview {
                     // The preview is derived from `home`, so it has to be
                     // recomputed against the catalog that just arrived.
@@ -4008,6 +4142,7 @@ impl AppState {
             (WM_APP_DETAIL, Payload::Detail(Ok(d), epoch)) => {
                 if epoch == self.detail_epoch {
                     self.detail_extra = Some(d);
+                    self.invalidate_detail_layout();
                     self.invalidate();
                 }
             }
@@ -4803,6 +4938,18 @@ mod tests {
 
         // Deeper than the end: range is clamped to the catalog length.
         assert_eq!(hi(100_000.0).min(len), len);
+    }
+
+    #[test]
+    fn scrollbar_thumb_stays_inside_the_track_and_tracks_scroll() {
+        let (track, top) = AppState::scrollbar_geometry(1000.0, 700.0, 600.0, 0.0);
+        let (_, bottom) = AppState::scrollbar_geometry(1000.0, 700.0, 600.0, 600.0);
+        assert!(top.top >= track.top && top.bottom <= track.bottom);
+        assert!(bottom.bottom <= track.bottom);
+        assert!(bottom.top > top.top);
+        // A page shorter than the viewport still gets a grabbable thumb.
+        let (_, short) = AppState::scrollbar_geometry(1000.0, 700.0, 1.0, 0.0);
+        assert!(short.bottom - short.top >= 32.0);
     }
 
     #[test]

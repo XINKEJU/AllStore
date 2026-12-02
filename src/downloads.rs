@@ -81,6 +81,25 @@ pub(crate) fn link_retryable(already_failed_over: bool, url: &str, err: &str) ->
     LINK_DEAD.iter().any(|m| err.contains(m))
 }
 
+/// Backoff that still honours Pause. A plain `sleep(4s)` kept the worker alive
+/// after the task had already been marked paused, so its progress state lied.
+fn sleep_cancelable(secs: u64, cancel: &AtomicBool) -> bool {
+    for _ in 0..(secs.saturating_mul(10)) {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    !cancel.load(Ordering::Relaxed)
+}
+
+/// Only a resolvable address can survive a restart. `gh:` and `ms:` are lazy
+/// addresses resolved at download time; dropping them here silently loses
+/// tasks the user already queued.
+fn is_restorable_url(url: &str) -> bool {
+    url.starts_with("http") || url.starts_with("gh:") || url.starts_with("ms:")
+}
+
 pub(crate) const DL_ROW_H: f32 = 100.0;
 /// How many transfers may hold a slot at once by default. Three keeps a fast
 /// line busy without opening a dozen sockets for a batch of updates. The user
@@ -740,7 +759,9 @@ impl AppState {
                         name, wait, attempt, MAX_RETRIES
                     )),
                 );
-                std::thread::sleep(std::time::Duration::from_secs(wait));
+                if !sleep_cancelable(wait, &cancel) {
+                    break Err("已暂停".into());
+                }
             };
             post(h, WM_APP_DL_DONE, Payload::DlDone { id, result });
         });
@@ -779,7 +800,7 @@ impl AppState {
         let mut restored = 0usize;
         let mut resumed_bytes = 0u64;
         for s in snaps {
-            if s.name.is_empty() || !s.url.starts_with("http") {
+            if s.name.is_empty() || !is_restorable_url(&s.url) {
                 continue;
             }
             self.next_dl_id += 1;
@@ -1016,7 +1037,7 @@ impl AppState {
         // An installer may have just been run from Downloads. Re-scan the
         // uninstall keys so the updates badge does not keep nagging.
         if self.mode == crate::app::Mode::Updates {
-            self.refresh_updates_local();
+            self.background_local_scan();
         }
         self.save_downloads();
         // A finished task frees its slot; give it to the next queued job.
@@ -1822,6 +1843,29 @@ mod tests {
             installing: false,
             cancel: Arc::new(AtomicBool::new(false)),
             failover: false,
+        }
+    }
+
+    #[test]
+    fn backoff_sleep_stops_when_the_task_is_paused() {
+        let cancel = AtomicBool::new(true);
+        let start = std::time::Instant::now();
+        assert!(!sleep_cancelable(30, &cancel));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn lazy_and_http_urls_survive_a_restart() {
+        for url in [
+            "https://example.com/a.exe",
+            "http://example.com/a.exe",
+            "gh:owner/repo",
+            "ms:9NBLGGH4NNS1",
+        ] {
+            assert!(is_restorable_url(url), "{url}");
+        }
+        for url in ["", "ftp://example.com/a.exe", "javascript:alert(1)"] {
+            assert!(!is_restorable_url(url), "{url}");
         }
     }
 

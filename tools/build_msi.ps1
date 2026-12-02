@@ -53,8 +53,11 @@ Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -Compression
 $msi = Join-Path $root "dist\AllStore-$ver-x64.msi"
 if (Test-Path $msi) { [System.IO.File]::Delete($msi) }
 
+# WiX UI ships its dialog strings per culture; without -culture it silently
+# falls back to English even though the package source is UTF-8.
 wix build `
     -arch x64 `
+    -culture zh-CN `
     -d "ProductVersion=$ver" `
     -d "SourceExe=$exe" `
     -d "IconFile=$(Join-Path $root 'assets\allstore.ico')" `

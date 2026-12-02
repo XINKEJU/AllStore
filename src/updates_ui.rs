@@ -104,6 +104,15 @@ fn tmp_dir_string() -> String {
 /// Stable, content-derived key for a partial download. The same app+URL maps
 /// to the same file across restarts, so an interrupted transfer can resume.
 /// FNV-1a 64-bit: dependency-free and deterministic.
+/// How many rows in a check result were not in the previous list. Used to
+/// keep a repeated background check from announcing the same updates again.
+pub(crate) fn new_update_count(previous: &[String], items: &[UpdateItem]) -> usize {
+    items
+        .iter()
+        .filter(|i| !previous.iter().any(|id| id == &i.soft_id))
+        .count()
+}
+
 pub(crate) fn part_key(name: &str, url: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in name.as_bytes().iter().chain(url.as_bytes()) {
@@ -496,19 +505,20 @@ impl AppState {
             return;
         }
         // The user may have just run an installer. Re-read the uninstall keys
-        // before showing the count; this is a local registry scan, no network.
-        self.refresh_updates_local();
+        // off-thread so opening this page never waits on the registry; the
+        // cached snapshot paints immediately and the result arrives shortly.
+        self.background_local_scan();
         let stale = update::now().saturating_sub(self.update_checked_at) > CATALOG_MAX_AGE;
         if stale && !self.update_checking {
             self.start_update_check();
             return;
         }
-        let hours = update::now().saturating_sub(self.update_checked_at) / 3600;
+        let age = crate::catcache::age_text(self.update_checked_at);
         self.status = format!(
-            "软件更新  ·  {} 个可更新  ·  本机 {} 款已装  ·  目录 {} 小时前",
+            "软件更新  ·  {} 个可更新  ·  本机 {} 款已装  ·  目录 {}",
             self.updates.len(),
             self.inventory.apps().len(),
-            hours
+            age
         );
         self.invalidate();
     }
@@ -553,6 +563,7 @@ impl AppState {
     }
 
     pub(crate) fn set_local_snapshot(&mut self, snap: Vec<Installed>) -> bool {
+        self.invalidate_detail_layout();
         self.inventory = Inventory::new(snap);
         self.last_local_scan = Instant::now();
         if self.update_catalog.is_empty() {
@@ -641,6 +652,9 @@ impl AppState {
         let was_updates_page = self.mode == Mode::Updates;
         match result {
             Ok(r) => {
+                let previous: Vec<String> =
+                    self.updates.iter().map(|u| u.soft_id.clone()).collect();
+                let fresh = new_update_count(&previous, &r.items);
                 self.update_catalog = r.catalog;
                 self.updates = r.items;
                 self.inventory = Inventory::new(r.local);
@@ -655,13 +669,17 @@ impl AppState {
                     } else {
                         format!("检查完成  ·  发现 {} 个可更新应用", n)
                     };
-                    // Only surface new results: a repeated background check
-                    // that finds the same list should not keep interrupting.
-                    if n > 0 {
-                        crate::toast::notify(
-                            "软件更新检查完成",
-                            &format!("发现 {} 个可更新应用，可在更新中心查看", n),
-                        );
+                    // A quiet background check only announces genuinely new
+                    // rows; the six-hour watchdog used to toast the same list
+                    // again and again while an update stayed unhandled.
+                    let announced = if quiet { fresh } else { n };
+                    if announced > 0 {
+                        let body = if announced == n {
+                            format!("发现 {n} 个可更新应用，可在更新中心查看")
+                        } else {
+                            format!("新增 {announced} 个可更新应用，可在更新中心查看")
+                        };
+                        crate::toast::notify("软件更新检查完成", &body);
                     }
                 }
             }
@@ -1297,6 +1315,24 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, i: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_check_counts_only_new_rows() {
+        let item = |id: &str| UpdateItem {
+            soft_id: id.into(),
+            name: id.into(),
+            current: "1.0".into(),
+            latest: "2.0".into(),
+            size: None,
+            logo: None,
+            url: String::new(),
+            hash: None,
+        };
+        let old = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(new_update_count(&old, &[item("a"), item("b")]), 0);
+        assert_eq!(new_update_count(&old, &[item("b"), item("c")]), 1);
+        assert_eq!(new_update_count(&[], &[item("a"), item("b")]), 2);
+    }
 
     #[test]
     fn extension_comes_from_the_final_url() {

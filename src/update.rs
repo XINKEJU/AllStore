@@ -78,18 +78,18 @@ pub fn save_cache(cache: &Cache) {
     let Some(p) = cache_path() else {
         return;
     };
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     if let Ok(s) = serde_json::to_string_pretty(cache) {
-        let _ = std::fs::write(p, s);
+        let _ = crate::persist::atomic_write(&p, &s);
     }
 }
 
 /// Pull a broad catalog from every enabled source. A failed source is skipped
 /// (its warning is logged) instead of aborting the whole check, so the store
 /// still opens when one feed is down.
-fn catalog(token: &str, progress: &mut dyn FnMut(usize, usize)) -> Result<Vec<App>, String> {
+fn catalog(
+    token: &str,
+    progress: &mut (dyn FnMut(usize, usize) + Send),
+) -> Result<Vec<App>, String> {
     let mut quiet = |_: &str| {};
     let merged = crate::source::catalog(token, progress, &mut quiet);
     net::log(&format!(
@@ -110,7 +110,10 @@ fn catalog(token: &str, progress: &mut dyn FnMut(usize, usize)) -> Result<Vec<Ap
     Ok(merged.apps)
 }
 
-pub fn check(token: &str, progress: &mut dyn FnMut(usize, usize)) -> Result<CheckResult, String> {
+pub fn check(
+    token: &str,
+    progress: &mut (dyn FnMut(usize, usize) + Send),
+) -> Result<CheckResult, String> {
     let catalog = catalog(token, progress)?;
     let local = installed::scan();
     Ok(CheckResult {

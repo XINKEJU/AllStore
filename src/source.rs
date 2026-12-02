@@ -189,11 +189,8 @@ impl UrlCheck {
                 pruned.checks.insert(url.clone(), *v);
             }
         }
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         if let Ok(s) = serde_json::to_string(&pruned) {
-            let _ = std::fs::write(p, s);
+            let _ = crate::persist::atomic_write(&p, &s);
         }
     }
 }
@@ -288,11 +285,8 @@ impl Mirrors {
                 pruned.map.insert(name.clone(), m.clone());
             }
         }
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         if let Ok(s) = serde_json::to_string(&pruned) {
-            let _ = std::fs::write(p, s);
+            let _ = crate::persist::atomic_write(&p, &s);
         }
     }
 }
@@ -522,7 +516,7 @@ pub struct Catalog {
 /// `note(text)` carries the free-form stage line ("正在校验 227 条下载链接…").
 pub fn catalog(
     token: &str,
-    progress: &mut dyn FnMut(usize, usize),
+    progress: &mut (dyn FnMut(usize, usize) + Send),
     note: &mut dyn FnMut(&str),
 ) -> Catalog {
     let settings = load_settings();
@@ -545,16 +539,28 @@ pub fn catalog(
     let total = jobs.len().max(1);
     progress(0, total);
 
-    // Fetch sources in parallel: a cold start used to wait for the slowest
-    // source *after* every faster one had already answered. Results are
-    // collected in `jobs` order so the merged list stays deterministic.
+    // Fetch sources in parallel and report each one as soon as it finishes.
+    // Advancing the bar in join order made a fast source look as slow as the
+    // slowest one. Results are still collected in `jobs` order, so merging is
+    // deterministic even though the callbacks arrive out of order.
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(progress));
+    let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tick = {
+        let progress = std::sync::Arc::clone(&progress);
+        let completed = std::sync::Arc::clone(&completed);
+        move || {
+            let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            (progress.lock().unwrap())(done, total);
+        }
+    };
     let results: Vec<Result<Vec<App>, String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = jobs
             .iter()
             .map(|name| {
                 let settings = &settings;
+                let tick = &tick;
                 scope.spawn(move || {
-                    if name == LENOVO {
+                    let r = if name == LENOVO {
                         lenovo(token)
                     } else if name == TENCENT {
                         tencent()
@@ -565,7 +571,9 @@ pub fn catalog(
                             Some(c) => custom(c),
                             None => Err("配置已变更".into()),
                         }
-                    }
+                    };
+                    tick();
+                    r
                 })
             })
             .collect();
@@ -573,12 +581,12 @@ pub fn catalog(
             .into_iter()
             .enumerate()
             .map(|(i, h)| {
-                let r = h
-                    .join()
-                    .unwrap_or_else(|_| Err(format!("{} 源线程异常", jobs[i])));
-                let done = i + 1;
-                progress(done, total);
-                r
+                h.join().unwrap_or_else(|_| {
+                    // A panicked worker never reaches its own tick; keep the
+                    // counter honest so the bar still ends at total/total.
+                    tick();
+                    Err(format!("{} 源线程异常", jobs[i]))
+                })
             })
             .collect()
     });
@@ -1011,11 +1019,8 @@ impl GhCache {
     }
     fn save(&self) {
         let Some(p) = gh_path() else { return };
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         if let Ok(s) = serde_json::to_string(self) {
-            let _ = std::fs::write(p, s);
+            let _ = crate::persist::atomic_write(&p, &s);
         }
     }
 }

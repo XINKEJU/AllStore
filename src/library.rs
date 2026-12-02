@@ -56,10 +56,10 @@ impl AppState {
     }
 
     pub fn show_library(&mut self) {
-        // Cheap guard: a scan touches every uninstall key (tens of ms), so
-        // reuse the snapshot taken at start-up when it is still fresh.
+        // A scan touches every uninstall key (tens of ms). Reuse a fresh
+        // snapshot for the first paint and refresh off-thread when stale.
         if self.last_local_scan.elapsed().as_secs() > 60 || self.lib_rows.is_empty() {
-            self.refresh_updates_local();
+            self.background_local_scan();
         }
         self.rebuild_library();
         self.scroll = 0;
@@ -334,9 +334,9 @@ pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> 
 
 pub(crate) fn apply(st: &mut AppState, kind: u8, i: usize) {
     if kind == HIT_LIB_REFRESH {
-        st.refresh_updates_local();
+        st.background_local_scan();
         st.rebuild_library();
-        st.status = format!("已刷新  ·  {} 个已安装软件", st.lib_rows.len());
+        st.status = format!("正在后台刷新本机软件  ·  当前 {} 个", st.lib_rows.len());
         st.invalidate();
         return;
     }

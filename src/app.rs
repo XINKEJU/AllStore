@@ -218,32 +218,22 @@ pub(crate) const NAV_GLYPH_CATEGORY: char = '\u{E71D}';
 /// Sidebar scroll step per wheel notch, in DIPs.
 const NAV_WHEEL_STEP: f32 = 54.0;
 
-/// Wheel momentum, in DIPs and seconds. The page speed is set directly from
-/// the rolling rate — the gap between two notches measures how fast the hand
-/// spins, and the list immediately moves at `travel / gap` — so fast rolling
-/// is fast on the very first notch and slow rolling stays slow, with no
-/// ramp-up lag to read as stickiness. Friction then bleeds the coast off
-/// frame by frame, giving a short glide after the wheel stops.
-///
-/// `WHEEL_NOTCH_TRAVEL` is one notch's share of the page (~123 DIP, about
-/// 1.5 rows, browser-like); `WHEEL_NOTCH_IMPULSE` is the baseline velocity
-/// whose coast covers exactly that distance, used when notches are spaced so
-/// far apart they never overlap.
-const WHEEL_FRICTION: f32 = 9.0;
+/// Wheel scrolling, in DIPs. Each notch adds one notch of travel to a target
+/// the page then chases with a short exponential (`WHEEL_FOLLOW_RATE`): the
+/// page speed is the rolling rate times the travel — fast rolling is fast on
+/// the very first notch, slow rolling stays slow — and when the wheel stops,
+/// the page covers the small remaining gap and lands exactly on target. This
+/// is the standard browser model; every alternative tried so far (1:1
+/// snapping, fixed per-notch ease-out, impulse accumulation, velocity
+/// tracking) was rejected in practice for ramp-up lag, deadness or coast
+/// overshoot.
 const WHEEL_NOTCH_TRAVEL: f32 = 123.0;
-const WHEEL_NOTCH_IMPULSE: f32 = 1200.0;
-/// Cap for a fast spin. Sized against the "not following the hand" complaint:
-/// at 7000 DIP/s the list flew at ~83 rows per second and still coasted long
-/// after the wheel stopped, so fast scrolling read as out of control. 3600
-/// caps the page at ~43 rows/s while rolling and a ~363 DIP (~4 rows) glide
-/// once it stops — fast, but the page still lands where the hand expects.
-const WHEEL_VEL_MAX: f32 = 3600.0;
-/// Below this speed the coast is over — stop the clock instead of creeping.
-/// 80 DIP/s is about one device pixel per frame at 60 fps: the tail below it
-/// is invisible, so cutting it there makes the stop land crisply instead of
-/// dragging a half-second crawl that then freezes (the "weird start/stop"
-/// feel of the 6 DIP/s threshold).
-const WHEEL_VEL_STOP: f32 = 80.0;
+/// How fast the page chases the wheel target, per second. 20 ≈ 63 % of the
+/// remaining gap in 50 ms and ~95 % in 150 ms: quick enough to track the
+/// hand, smooth enough that consecutive notches merge into one continuous
+/// motion. The steady lag behind the target is speed/rate — about one row at
+/// a 15-notch spin — so the page never feels like it is fighting the wheel.
+const WHEEL_FOLLOW_RATE: f32 = 20.0;
 
 /// The header logo is the real app icon, compiled into the binary (16 KB) so
 /// the window never depends on a file next to the exe.
@@ -402,11 +392,11 @@ pub struct NavItem {
 }
 
 /// A fixed-duration ease-out for the **sidebar's** wheel notches. The main
-/// list uses the momentum model (`coast_step`) instead; the sidebar is a
-/// short row picker where a crisp per-notch glide reads better than coasting.
-/// Exponential following was tried first and rejected: it always trails the
-/// accumulated target, so a fast spin left the list behind and kept creeping
-/// for ~250 ms after the wheel stopped — a laggy feel.
+/// list chases an accumulated target with a short exponential instead; the
+/// sidebar is a short row picker where a crisp per-notch glide reads better.
+/// Exponential following was tried there first and rejected: it always
+/// trails the accumulated target, so a fast spin left the list behind and
+/// kept creeping for ~250 ms after the wheel stopped — a laggy feel.
 struct Glide {
     start: f32,
     dist: f32,
@@ -524,19 +514,11 @@ pub struct AppState {
     /// to find the row you were reading.
     saved_scroll: [i32; 6],
     /// Fractional position and wheel target. Touchpad deltas write
-    /// `scroll_frac` directly; wheel notches add momentum (`wheel_vel`) that
-    /// the animation clock integrates frame by frame. Direct resets go
-    /// through `set_scroll`.
+    /// `scroll_frac` directly; wheel notches add travel to `scroll_target`
+    /// and the exponential follow integrates it frame by frame. Direct
+    /// resets go through `set_scroll`.
     scroll_frac: f32,
     scroll_target: f32,
-    /// Coasting velocity from wheel notches, DIP/s (positive = scroll down).
-    /// Set directly from the rolling rate on every notch — page speed tracks
-    /// the hand instead of ramping up — and zeroed by touchpad input, paging,
-    /// drags and page changes.
-    wheel_vel: f32,
-    /// Time of the previous wheel notch; the gap between notches is the
-    /// rolling speed the page must match.
-    last_notch: Option<Instant>,
     /// (hit kind, index) of the control under the pointer.
     pub hover: Option<(u8, usize)>,
     /// Opacity of that hover tint, eased toward 1 while the pointer stays.
@@ -770,8 +752,6 @@ impl AppState {
             saved_scroll: [0; 6],
             scroll_frac: 0.0,
             scroll_target: 0.0,
-            wheel_vel: 0.0,
-            last_notch: None,
             hover: None,
             hover_anim: Motion::new(0.0),
             hover_since: Instant::now(),
@@ -1505,34 +1485,22 @@ impl AppState {
         live |= self.page_anim.step(dt);
         live |= self.entry_anim.step(dt);
         live |= self.status_anim.step(dt);
-        // Wheel notches set the coasting velocity straight from the rolling
-        // rate (`notch_velocity`), so the list moves at the hand's speed
-        // with no ramp-up; here friction just bleeds the glide off frame by
-        // frame after the wheel stops.
+        // The page chases the wheel/paging target with a short exponential:
+        // wheel notches stack travel onto the target, so page speed equals
+        // the rolling rate times the notch travel, and stopping the wheel
+        // only leaves the small lag to cover before landing on target.
         // The paint uses `scroll_frac` directly, so motion is sub-pixel:
         // rounding to whole DIPs made every frame jump 2 device pixels at
         // 200 % scaling and read as stutter.
-        if self.wheel_vel != 0.0 {
-            let max = self.max_scroll() as f32;
-            let (p, v) = Self::coast_step(self.scroll_frac, self.wheel_vel, dt, max);
-            self.scroll_frac = p;
-            self.scroll = p.round() as i32;
-            self.wheel_vel = v;
-            self.scroll_target = p;
+        let d = self.scroll_target - self.scroll_frac;
+        if d.abs() > 0.25 {
+            self.scroll_frac =
+                Self::chase(self.scroll_frac, self.scroll_target, dt, WHEEL_FOLLOW_RATE);
+            self.scroll = self.scroll_frac.round() as i32;
             live = true;
-        } else {
-            // Paging (Home/End/PageUp/PageDown) keeps the softer exponential
-            // follow: a long jump deserves a longer, gentler glide than a
-            // wheel notch.
-            let d = self.scroll_target - self.scroll_frac;
-            if d.abs() > 0.05 {
-                self.scroll_frac += d * (1.0 - (-dt * 18.0).exp());
-                self.scroll = self.scroll_frac.round() as i32;
-                live = true;
-            } else if self.scroll_frac != self.scroll_target {
-                self.scroll_frac = self.scroll_target;
-                self.scroll = self.scroll_target.round() as i32;
-            }
+        } else if self.scroll_frac != self.scroll_target {
+            self.scroll_frac = self.scroll_target;
+            self.scroll = self.scroll_target.round() as i32;
         }
         // The sidebar glides the same way instead of teleporting by a whole
         // row per wheel notch.
@@ -1593,7 +1561,6 @@ impl AppState {
         self.scroll = v;
         self.scroll_frac = v as f32;
         self.scroll_target = v as f32;
-        self.wheel_vel = 0.0;
         self.nav_glide = None;
     }
 
@@ -1653,9 +1620,6 @@ impl AppState {
     /// Home/End). Small wheel deltas go through `scroll_by` instead.
     fn scroll_to(&mut self, target: i32) {
         let max = self.max_scroll();
-        // Paging owns the exponential follow from here; wheel momentum must
-        // not fight it for the same offset.
-        self.wheel_vel = 0.0;
         self.scroll_target = (target as f32).clamp(0.0, max as f32);
         self.start_anim();
     }
@@ -1677,69 +1641,38 @@ impl AppState {
     ///   zero and then jumping a whole notch at once. The hand has taken
     ///   over, so pending momentum is cancelled.
     /// * A classic mouse notch arrives as ±WHEEL_DELTA (120). Snapping one
-    ///   notch per frame read as a jump, a fixed ease-out read as dead, and
-    ///   accumulating impulses ramped up for several notches before the page
-    ///   caught up with the hand (the sticky feel). Instead the gap between
-    ///   notches measures the rolling rate and the page speed is set straight
-    ///   to `travel / gap` — fast rolling is fast immediately, slow rolling
-    ///   stays slow, and stopping leaves only the short friction glide.
-    ///   See [`Self::notch_velocity`].
+    ///   notch per frame read as a jump, a fixed per-notch ease-out capped
+    ///   the speed at one glide per notch (dead under fast spins), impulse
+    ///   accumulation ramped up for several notches before catching up with
+    ///   the hand, and velocity tracking pulsed at the notch frequency. The
+    ///   notch instead stacks travel onto a target the page chases with a
+    ///   short exponential (`WHEEL_FOLLOW_RATE`) — page speed is rolling
+    ///   rate × travel, with no ramp-up, no pulse and a tiny landing gap.
     fn scroll_by(&mut self, delta: f32, smooth: bool) {
         let max = self.max_scroll() as f32;
         if smooth {
             // Touchpad deltas are throttled to a third of their raw amount:
             // the fraction is kept so sub-DIP movements still accumulate.
-            self.wheel_vel = 0.0;
             let v = (self.scroll_frac + delta / 3.0).clamp(0.0, max);
             self.scroll_frac = v;
             self.scroll_target = v;
             self.scroll = v.round() as i32;
         } else {
-            self.scroll_target = (self.scroll_target + delta).clamp(0.0, max);
-            let s = delta.signum();
-            // Reverse input kills the momentum instead of fighting it.
-            if self.wheel_vel != 0.0 && self.wheel_vel.signum() != s {
-                self.wheel_vel = 0.0;
-                self.last_notch = None;
-            }
-            // The gap since the previous notch is the rolling speed, and the
-            // page speed is set straight to `travel / gap` — no impulse
-            // accumulation, so there is no ramp-up lag: the very first fast
-            // notch already moves at the hand's speed, and when the wheel
-            // stops only the short friction glide remains.
-            let now = Instant::now();
-            let gap = self
-                .last_notch
-                .map(|t| now.duration_since(t).as_secs_f32())
-                .unwrap_or(1.0);
-            self.last_notch = Some(now);
-            // Free-spin wheels pack several notches into one message
-            // (±240, ±480…); each notch carries its own share of travel.
-            let travel = WHEEL_NOTCH_TRAVEL * (delta / 120.0).abs().max(1.0);
-            let v = Self::notch_velocity(gap, travel);
-            self.wheel_vel = v * s;
+            // Each notch adds its travel to the target; free-spin wheels
+            // packing several notches into one message (±240, ±480…) simply
+            // add several travels at once. The follow in `step_frame` turns
+            // the accumulated gap into speed proportional to the rolling
+            // rate, so nothing here needs to measure time.
+            self.scroll_target =
+                (self.scroll_target + (delta / 120.0) * WHEEL_NOTCH_TRAVEL).clamp(0.0, max);
             self.start_anim();
         }
     }
 
-    /// Velocity for the incoming notch, from the gap to the previous one.
-    /// At brisk rates the page moves exactly at the rolling speed
-    /// (`travel / gap`); slower than that, the notches never overlap, so
-    /// each one falls back to the single-notch baseline glide. Clamped so a
-    /// message burst can neither exceed the spin cap nor divide by ~zero.
-    fn notch_velocity(gap_secs: f32, travel: f32) -> f32 {
-        let rate_vel = travel / gap_secs.clamp(0.016, 1.0);
-        rate_vel.clamp(WHEEL_NOTCH_IMPULSE, WHEEL_VEL_MAX)
-    }
-
-    /// One frame of inertial coasting: friction decays the velocity, the
-    /// position advances, and the motion ends when the speed drops below
-    /// `WHEEL_VEL_STOP` or the list hits either end (no bounce).
-    fn coast_step(pos: f32, vel: f32, dt: f32, max: f32) -> (f32, f32) {
-        let vel = vel * (-WHEEL_FRICTION * dt).exp();
-        let pos = (pos + vel * dt).clamp(0.0, max);
-        let stopped = vel.abs() < WHEEL_VEL_STOP || pos <= 0.0 || pos >= max;
-        (pos, if stopped { 0.0 } else { vel })
+    /// One frame of the exponential chase toward the target. Split out pure
+    /// for tests: this is the whole feel of wheel scrolling now.
+    fn chase(pos: f32, target: f32, dt: f32, rate: f32) -> f32 {
+        pos + (target - pos) * (1.0 - (-rate * dt).exp())
     }
 
     /// Retarget the selection pill; called whenever the active row changes.
@@ -3701,12 +3634,10 @@ impl AppState {
                 let per_px = self.scroll_max as f32 / (track.bottom - track.top).max(1.0);
                 let page = (thumb.bottom - thumb.top) * 0.8 * per_px;
                 // A track click pages, and glides there like the wheel does —
-                // the page-sized leap should not teleport. Impulse over
-                // friction is the coast distance, so scale for exactly one
-                // page instead of one wheel notch.
+                // the page-sized leap should not teleport. Same chase model:
+                // add the travel to the target and let the follow animate it.
                 let dist = if y < thumb.top { -page } else { page };
-                self.scroll_target = (self.scroll_frac + dist).clamp(0.0, self.scroll_max as f32);
-                self.wheel_vel = (dist * WHEEL_FRICTION).clamp(-WHEEL_VEL_MAX, WHEEL_VEL_MAX);
+                self.scroll_target = (self.scroll_target + dist).clamp(0.0, self.scroll_max as f32);
                 self.start_anim();
                 self.invalidate();
             }
@@ -5223,105 +5154,57 @@ mod tests {
     }
 
     #[test]
-    fn one_notch_coasts_like_a_browser_notch() {
-        // Momentum sizing: the impulse over friction is the total coasting
-        // distance. One notch must coast ~116 DIP (about 1.5 rows) and land
-        // crisply — the earlier 40 DIP sizing made several wheel turns
-        // barely move the page, and the long crawl tail made it read as
-        // mushy.
-        let mut pos = 100.0;
-        let mut vel = WHEEL_NOTCH_IMPULSE;
+    fn one_notch_glides_a_browser_notch_of_travel() {
+        // One notch = WHEEL_NOTCH_TRAVEL added to the target; the exponential
+        // chase must cover most of it quickly and land exactly on target.
         let dt = 1.0 / 60.0;
-        let mut steps = 0;
-        while vel != 0.0 && steps < 600 {
-            (pos, vel) = AppState::coast_step(pos, vel, dt, 10_000.0);
-            steps += 1;
-        }
-        let dist = pos - 100.0;
-        // ~116 DIP measured: semi-implicit integration decays before moving,
-        // and the 80 DIP/s stop threshold trims the invisible tail — still
-        // one-plus rows of travel per notch, like a browser.
-        assert!(
-            (dist - 116.0).abs() < 3.0,
-            "coast {} DIP, expected ~116",
-            dist
-        );
-        // The stop must land crisply: under 0.4 s instead of the 0.6 s crawl
-        // the old 6 DIP/s threshold produced.
-        assert!(
-            (steps as f32 * dt) < 0.4,
-            "one notch must settle in ~0.3 s, took {}",
-            steps as f32 * dt
-        );
-    }
-
-    #[test]
-    fn notch_velocity_tracks_the_rolling_rate() {
-        // The page speed must equal the rolling speed the moment a notch
-        // arrives: travel over the measured gap. At ~12 notches/s the page
-        // moves ~1480 DIP/s — instantly, no impulse ramp-up.
-        let brisk = AppState::notch_velocity(0.083, WHEEL_NOTCH_TRAVEL);
-        assert!((brisk - 1481.0).abs() < 10.0, "brisk rate → {}", brisk);
-        // Slower than one notch per ~180 ms the glides never overlap, so
-        // every notch falls back to the single-notch baseline (~123 DIP).
-        assert_eq!(
-            AppState::notch_velocity(0.5, WHEEL_NOTCH_TRAVEL),
-            WHEEL_NOTCH_IMPULSE
-        );
-        assert_eq!(
-            AppState::notch_velocity(2.0, WHEEL_NOTCH_TRAVEL),
-            WHEEL_NOTCH_IMPULSE
-        );
-        // A burst of messages cannot exceed the spin cap, however tightly
-        // they are packed.
-        assert_eq!(
-            AppState::notch_velocity(0.001, WHEEL_NOTCH_TRAVEL),
-            WHEEL_VEL_MAX
-        );
-    }
-
-    #[test]
-    fn fast_spin_cap_coasts_far_but_settles() {
-        // The velocity cap bounds a wild flick: ~363 DIP of coasting that
-        // settles in ~0.43 s. The cap is deliberately tight — at 7000 the
-        // page flew at ~83 rows/s and coasted far past the hand, which read
-        // as fast scrolling not following the wheel.
         let mut pos = 0.0;
-        let mut vel = WHEEL_VEL_MAX;
-        let dt = 1.0 / 60.0;
-        let mut steps = 0;
-        while vel != 0.0 && steps < 600 {
-            (pos, vel) = AppState::coast_step(pos, vel, dt, 100_000.0);
-            steps += 1;
+        for _ in 0..9 {
+            pos = AppState::chase(pos, WHEEL_NOTCH_TRAVEL, dt, WHEEL_FOLLOW_RATE);
         }
         assert!(
-            (pos - 363.0).abs() < 8.0,
-            "cap coast {} DIP, expected ~363",
+            pos > WHEEL_NOTCH_TRAVEL * 0.9,
+            "150 ms must cover 90 % of a notch, got {}",
             pos
         );
+        // The follow keeps running until within 0.25 DIP, then snaps: a
+        // single notch must fully land in well under half a second.
+        let mut frames = 9;
+        while (WHEEL_NOTCH_TRAVEL - pos).abs() > 0.25 && frames < 60 {
+            pos = AppState::chase(pos, WHEEL_NOTCH_TRAVEL, dt, WHEEL_FOLLOW_RATE);
+            frames += 1;
+        }
         assert!(
-            (steps as f32 * dt) < 0.6,
-            "cap coast must settle in ~0.45 s, took {}",
-            steps as f32 * dt
+            (WHEEL_NOTCH_TRAVEL - pos).abs() <= 0.25 && frames < 30,
+            "must land crisply: {} DIP left after {} frames",
+            WHEEL_NOTCH_TRAVEL - pos,
+            frames
         );
     }
 
     #[test]
-    fn momentum_dies_at_the_list_bounds() {
-        // No bounce: reaching either end zeroes the velocity right away.
+    fn fast_rolling_scales_the_page_speed_without_ramp_up() {
+        // Stacking notches onto the target must make the page speed follow
+        // the rolling rate immediately: after a second of ~12 notches/s the
+        // page moves at ~12 × travel per second with a lag of speed/rate
+        // (~1.3 rows), never slower — the ramp-up that read as stickiness.
         let dt = 1.0 / 60.0;
-        let (mut pos, mut vel) = (5.0, -WHEEL_VEL_MAX);
-        while vel != 0.0 {
-            (pos, vel) = AppState::coast_step(pos, vel, dt, 100.0);
+        let rate = 12.0; // notches per second
+        let (mut pos, mut target) = (0.0, 0.0);
+        let mut speed_end = 0.0;
+        for frame in 0..60 {
+            target += WHEEL_NOTCH_TRAVEL * rate * dt;
+            pos = AppState::chase(pos, target, dt, WHEEL_FOLLOW_RATE);
+            speed_end = pos;
+            let _ = frame;
         }
-        assert_eq!(pos, 0.0);
-        let (mut pos, mut vel) = (95.0, WHEEL_VEL_MAX);
-        while vel != 0.0 {
-            (pos, vel) = AppState::coast_step(pos, vel, dt, 100.0);
-        }
-        assert_eq!(pos, 100.0);
-        // Mid-list coasting keeps the residual velocity until it decays.
-        let (pos, vel) = AppState::coast_step(50.0, 300.0, dt, 100.0);
-        assert!(pos > 50.0 && vel > 0.0);
+        // The lag behind the target converges to speed/rate ≈ 74 DIP.
+        let lag = target - pos;
+        assert!(
+            lag > 40.0 && lag < 110.0,
+            "steady lag {} DIP, expected ~74",
+            lag
+        );
+        assert!(speed_end > 1000.0, "page must have kept up: {}", speed_end);
     }
 }

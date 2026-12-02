@@ -214,7 +214,6 @@ pub(crate) const NAV_GROUP_GAP: f32 = 30.0;
 /// font: every code point below resolves to a glyph on Windows 10/11.
 pub(crate) const NAV_GLYPH_HOME: char = '\u{E80F}';
 pub(crate) const NAV_GLYPH_LIBRARY: char = '\u{E82D}';
-pub(crate) const NAV_GLYPH_CATEGORY: char = '\u{E71D}';
 /// Sidebar scroll step per wheel notch, in DIPs.
 const NAV_WHEEL_STEP: f32 = 54.0;
 
@@ -389,8 +388,13 @@ pub enum NavKind {
 #[derive(Clone)]
 pub struct NavItem {
     pub label: String,
-    pub code: String,
-    pub id: String,
+    /// Lenovo `(code, classId)` pairs fetched for this row, in display order.
+    /// Several pairs means this row merges that many source categories.
+    pub classes: Vec<(String, String)>,
+    /// Source category names (Tencent / GitHub vocabulary) that belong on this
+    /// row. Rows already in memory are matched by name, so a merged row shows
+    /// every source's apps without another request.
+    pub cats: Vec<String>,
     pub kind: NavKind,
     /// 0 = 发现, 1 = 管理, 2 = 分类. Group headers are derived from this.
     pub group: u8,
@@ -398,6 +402,107 @@ pub struct NavItem {
     /// icon reads as static text; the glyph is what makes it look clickable.
     pub glyph: char,
 }
+
+/// One sidebar category, with all of its fields fixed up front.
+///
+/// The store's own taxonomy has nineteen narrow buckets ("解压刻录", "驱动工具",
+/// "剪辑工具", …). Nineteen rows do not fit the window, and the buckets split
+/// near-identical apps across rows that the user cannot tell apart. These
+/// groups merge the buckets into twelve rows a shopper can actually scan.
+///
+/// The glyph is written per row instead of being guessed from the label by
+/// keyword: a keyword table mapped "剪辑工具" onto a generic wrench and
+/// "桌面美化" onto a blank list icon, and any label the table did not know
+/// silently got the same fallback, which is how rows ended up with the wrong
+/// icon.
+pub(crate) struct CategoryDef {
+    pub label: &'static str,
+    pub glyph: char,
+    pub classes: &'static [(&'static str, &'static str)],
+    pub aliases: &'static [&'static str],
+}
+
+pub(crate) const CATEGORIES: &[CategoryDef] = &[
+    CategoryDef {
+        label: "聊天社交",
+        glyph: '\u{E8BD}',
+        classes: &[("soft", "1")],
+        aliases: &["聊天社交"],
+    },
+    CategoryDef {
+        label: "浏览器网络",
+        glyph: '\u{E774}',
+        classes: &[("soft", "3"), ("soft", "4")],
+        aliases: &["浏览器", "下载工具"],
+    },
+    CategoryDef {
+        label: "影音图像",
+        glyph: '\u{E8B2}',
+        classes: &[("soft", "5"), ("soft", "6"), ("soft", "7"), ("soft", "15")],
+        aliases: &["视频软件", "音乐软件", "图片图形", "剪辑工具"],
+    },
+    CategoryDef {
+        label: "办公教育",
+        glyph: '\u{E8A5}',
+        classes: &[("soft", "12"), ("soft", "2")],
+        aliases: &["办公教育", "输入法"],
+    },
+    CategoryDef {
+        label: "编程开发",
+        glyph: '\u{E943}',
+        classes: &[("soft", "13")],
+        aliases: &["编程软件"],
+    },
+    CategoryDef {
+        label: "系统工具",
+        glyph: '\u{E90F}',
+        // 系统 / 驱动 / 解压刻录 / 安全 / 桌面美化 — the bucket every store
+        // keeps as "utilities"; as five separate rows they pushed the list
+        // past the window and each page held a dozen apps.
+        classes: &[
+            ("soft", "10"),
+            ("soft", "11"),
+            ("soft", "9"),
+            ("soft", "8"),
+            ("soft", "18"),
+        ],
+        aliases: &["系统工具", "驱动工具", "解压刻录", "安全防护", "桌面美化"],
+    },
+    CategoryDef {
+        label: "游戏娱乐",
+        glyph: '\u{E7FC}',
+        classes: &[
+            ("game", "19"),
+            ("game", "20"),
+            ("game", "21"),
+            ("game", "22"),
+            ("game", "23"),
+            ("game", "24"),
+            ("game", "25"),
+            ("game", "26"),
+            ("game", "28"),
+        ],
+        aliases: &["游戏"],
+    },
+    CategoryDef {
+        label: "AI 与助手",
+        glyph: '\u{EA80}',
+        classes: &[("soft", "17"), ("soft", "40")],
+        aliases: &["助手工具"],
+    },
+    CategoryDef {
+        label: "理财金融",
+        glyph: '\u{E8C7}',
+        classes: &[("soft", "14")],
+        aliases: &["理财金融"],
+    },
+    CategoryDef {
+        label: "其他应用",
+        glyph: '\u{E9CE}',
+        classes: &[("soft", "99")],
+        aliases: &[],
+    },
+];
 
 /// A fixed-duration ease-out for the **sidebar's** wheel notches. The main
 /// list scrolls on Chromium's curve ([`ScrollCurve`]) instead; the sidebar is
@@ -876,24 +981,7 @@ impl AppState {
             width,
             height,
             token: String::new(),
-            nav: vec![
-                NavItem {
-                    label: "推荐".into(),
-                    code: "soft".into(),
-                    id: "-1".into(),
-                    kind: NavKind::Browse,
-                    group: 0,
-                    glyph: NAV_GLYPH_HOME,
-                },
-                NavItem {
-                    label: "我的软件".into(),
-                    code: String::new(),
-                    id: String::new(),
-                    kind: NavKind::Library,
-                    group: 1,
-                    glyph: NAV_GLYPH_LIBRARY,
-                },
-            ],
+            nav: Self::base_nav(),
             active_nav: 0,
             apps: Vec::new(),
             card_texts: Vec::new(),
@@ -1033,7 +1121,7 @@ impl AppState {
             let n = c.apps.len();
             state.update_catalog = c.apps.clone();
             state.home = c.apps.clone();
-            state.load_nav(&c.classes);
+            state.load_nav();
             state.set_apps(c.apps, "推荐应用");
             // `set_apps` resets the offset; the cached list is exactly the
             // layout the user left, so restore their row before first paint.
@@ -1041,6 +1129,18 @@ impl AppState {
             state.set_scroll(state.saved_scroll[0].clamp(0, max));
             state.status = format!("本地缓存（{}）· 共 {} 款应用 · 正在后台刷新…", age, n);
             CACHE_WARM.store(true, Ordering::Relaxed);
+        }
+        // Resolve the saved selection now that the sidebar exists. The index
+        // in view.json belongs to the taxonomy of the session that wrote it,
+        // so matching the label is what keeps a category merge from dropping
+        // the user on an unrelated page.
+        if let Some(i) = state
+            .nav
+            .iter()
+            .position(|n| !view.nav_label.is_empty() && n.label == view.nav_label)
+        {
+            state.active_nav = i;
+            state.nav_pill = Motion::new(state.nav_y(i));
         }
         state
     }
@@ -1801,6 +1901,11 @@ impl AppState {
         persist::save_view(&persist::ViewState {
             source_filter: self.source_filter.clone(),
             active_nav: self.active_nav,
+            nav_label: self
+                .nav
+                .get(self.active_nav)
+                .map(|n| n.label.clone())
+                .unwrap_or_default(),
             scroll: self.saved_scroll.to_vec(),
         });
     }
@@ -1911,50 +2016,57 @@ impl AppState {
         self.start_anim();
     }
 
-    fn load_nav(&mut self, classes: &[ClassGroup]) {
-        let previous = self
-            .nav
-            .get(self.active_nav)
-            .map(|n| (n.kind.clone(), n.id.clone()));
-        self.nav.clear();
+    /// The two fixed rows above the category list.
+    fn base_nav() -> Vec<NavItem> {
+        vec![
+            NavItem {
+                label: "推荐".into(),
+                classes: vec![("soft".into(), "-1".into())],
+                cats: Vec::new(),
+                kind: NavKind::Browse,
+                group: 0,
+                glyph: NAV_GLYPH_HOME,
+            },
+            NavItem {
+                label: "我的软件".into(),
+                classes: Vec::new(),
+                cats: Vec::new(),
+                kind: NavKind::Library,
+                group: 1,
+                glyph: NAV_GLYPH_LIBRARY,
+            },
+        ]
+    }
+
+    /// Rebuild the sidebar from [`CATEGORIES`]. The rows are fixed rather than
+    /// derived from the source's class list, so the sidebar no longer grows or
+    /// reorders with whatever taxonomy the store happens to return today, and
+    /// a class the store removed cannot take a whole group of apps with it —
+    /// the merged rows still collect those apps by category name.
+    fn load_nav(&mut self) {
+        let previous = self.nav.get(self.active_nav).map(|n| n.label.clone());
+        self.nav = Self::base_nav();
         self.nav_scroll = 0.0;
         self.nav_scroll_target = 0.0;
         self.nav_glide = None;
-        for (label, code, id, kind, group, glyph) in [
-            ("推荐", "soft", "-1", NavKind::Browse, 0u8, NAV_GLYPH_HOME),
-            ("我的软件", "", "", NavKind::Library, 1u8, NAV_GLYPH_LIBRARY),
-        ] {
+        for d in CATEGORIES {
             self.nav.push(NavItem {
-                label: label.into(),
-                code: code.into(),
-                id: id.into(),
-                kind,
-                group,
-                glyph,
+                label: d.label.into(),
+                classes: d
+                    .classes
+                    .iter()
+                    .map(|(c, i)| ((*c).to_string(), (*i).to_string()))
+                    .collect(),
+                cats: d.aliases.iter().map(|s| (*s).to_string()).collect(),
+                kind: NavKind::Browse,
+                group: 2,
+                glyph: d.glyph,
             });
         }
-        for g in classes {
-            if g.code != "soft" {
-                continue;
-            }
-            // The sidebar scrolls, so keep every category the source provides.
-            // A hard cap used to hide later groups with no way to reach them.
-            for c in &g.list {
-                if c.name == "全部" {
-                    continue;
-                }
-                self.nav.push(NavItem {
-                    label: c.name.clone(),
-                    code: g.code.clone(),
-                    id: c.id.clone(),
-                    kind: NavKind::Browse,
-                    group: 2,
-                    glyph: category_glyph(&c.name),
-                });
-            }
-        }
+        // Restore by label: the index moves whenever the taxonomy is edited,
+        // and landing on the wrong category after an update reads as a bug.
         self.active_nav = previous
-            .and_then(|(kind, id)| self.nav.iter().position(|n| n.kind == kind && n.id == id))
+            .and_then(|label| self.nav.iter().position(|n| n.label == label))
             .unwrap_or(0);
         self.nav_pill.snap(self.nav_y(self.active_nav));
     }
@@ -2022,28 +2134,77 @@ impl AppState {
         let token = self.token.clone();
         let label = item.label.clone();
         // Rows of every other source that belong to this category, already in
-        // memory: a category page is "Lenovo's page plus whoever else has a
-        // matching category", with no extra request.
+        // memory: a category page is "the store's page plus whoever else has a
+        // matching category", with no extra request. A merged row matches any
+        // of its aliases, which is what keeps Tencent and GitHub apps visible
+        // under the wider labels.
         let extra: Vec<App> = self
             .home
             .iter()
             .filter(|a| {
-                a.category.as_deref() == Some(item.label.as_str()) && !a.id.starts_with('L')
+                !a.id.starts_with('L')
+                    && a.category
+                        .as_deref()
+                        .is_some_and(|c| item.cats.iter().any(|k| k == c))
             })
             .cloned()
             .collect();
-        let cat = item.label.clone();
+        let classes = item.classes.clone();
         std::thread::spawn(move || {
-            let r = net::class_apps(&token, &item.code, &item.id, 36).map(|mut v| {
-                for a in &mut v {
-                    a.source = Some(crate::source::LENOVO.into());
-                    a.category = Some(cat.clone());
-                }
-                v.extend(extra);
-                (crate::source::dedup(v), label)
+            // A merged row is several source buckets. Fetch them in parallel so
+            // the page waits for the slowest request, not the sum of them.
+            let results: Vec<Result<Vec<App>, String>> = std::thread::scope(|s| {
+                let handles: Vec<_> = classes
+                    .iter()
+                    .map(|(code, id)| {
+                        let token = &token;
+                        s.spawn(move || net::class_apps(token, code, id, 36))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err("分类请求线程崩溃".into())))
+                    .collect()
             });
+            let r = Self::merge_category_rows(results, &label, extra);
             post(h, WM_APP_LIST, Payload::List(r, epoch));
         });
+    }
+
+    /// Fold the per-bucket answers of one sidebar row into a single page.
+    ///
+    /// A merged row asks several source buckets; any of them may time out.
+    /// Keep whatever answered, relabel the rows to the sidebar label so the
+    /// page reads consistently, append the in-memory rows of the other sources
+    /// and dedup — and only report an error when nothing at all came back and
+    /// the page would otherwise be empty.
+    fn merge_category_rows(
+        results: Vec<Result<Vec<App>, String>>,
+        label: &str,
+        extra: Vec<App>,
+    ) -> Result<(Vec<App>, String), String> {
+        let mut merged: Vec<App> = Vec::new();
+        let mut failure: Option<String> = None;
+        for r in results {
+            match r {
+                Ok(mut v) => {
+                    for a in &mut v {
+                        a.source = Some(crate::source::LENOVO.into());
+                        a.category = Some(label.to_string());
+                    }
+                    merged.extend(v);
+                }
+                Err(e) => failure = Some(e),
+            }
+        }
+        if merged.is_empty() {
+            return match failure {
+                Some(e) if extra.is_empty() => Err(e),
+                _ => Ok((crate::source::dedup(extra), label.to_string())),
+            };
+        }
+        merged.extend(extra);
+        Ok((crate::source::dedup(merged), label.to_string()))
     }
 
     /// Utility pages are opened from icons rather than navigation rows, so
@@ -4395,7 +4556,7 @@ impl AppState {
                 let n = apps.len();
                 self.load_error = None;
                 self.token = token;
-                self.load_nav(&classes);
+                self.load_nav();
                 // The catalog already probed and repaired every third-party
                 // link on its worker thread, so what arrives here is usable
                 // as-is (and still round-robin mixed).
@@ -4644,41 +4805,6 @@ pub(crate) fn nav_list_bottom(groups: &[u8]) -> f32 {
         y += NAV_ROW_H;
     }
     y + 6.0
-}
-
-/// Icon for a category row. The catalog hands us free-text names ("聊天社交",
-/// "下载工具", …) that change between sources, so this matches on keywords
-/// instead of exact labels and falls back to a neutral list glyph. Every glyph
-/// below was checked against Segoe MDL2 Assets on Windows 10/11.
-pub(crate) fn category_glyph(name: &str) -> char {
-    const RULES: &[(&[&str], char)] = &[
-        (&["聊天", "社交", "通讯", "即时"], '\u{E8BD}'),
-        (&["输入法", "字体", "打字"], '\u{E765}'),
-        (&["浏览", "网页", "上网", "网络"], '\u{E774}'),
-        (&["下载", "传输", "离线"], '\u{E896}'),
-        (&["视频", "影视", "播放", "直播"], '\u{E714}'),
-        (&["音乐", "音频", "电台", "听书"], '\u{E8D6}'),
-        (
-            &["图像", "图片", "图形", "设计", "摄影", "壁纸"],
-            '\u{E9D2}',
-        ),
-        (&["办公", "文档", "笔记", "阅读", "电子书"], '\u{E8A5}'),
-        (&["游戏", "娱乐"], '\u{E7FC}'),
-        (&["开发", "编程", "代码", "运维"], '\u{E943}'),
-        (&["教育", "学习", "考试", "词典"], '\u{E7BE}'),
-        (&["安全", "杀毒", "防护", "管家", "密码"], '\u{EA18}'),
-        (&["系统", "优化", "清理", "驱动", "硬件"], '\u{E713}'),
-        (&["压缩", "解压", "文件", "资源管理"], '\u{E8B7}'),
-        (&["购物", "电商", "生活"], '\u{E719}'),
-        (&["财经", "股票", "金融", "理财"], '\u{E9D9}'),
-        (&["工具", "实用", "效率"], '\u{E8EC}'),
-    ];
-    for (keys, glyph) in RULES {
-        if keys.iter().any(|k| name.contains(k)) {
-            return *glyph;
-        }
-    }
-    NAV_GLYPH_CATEGORY
 }
 
 /// Source filter chips ("全部源 / 联想 / 腾讯 / …") laid out inside the hero
@@ -4932,22 +5058,116 @@ mod tests {
         assert!(last_bottom > TOP_H);
     }
 
-    /// Every category gets an icon, and unknown names fall back rather than
-    /// leaving a hole in front of the label.
+    /// The sidebar is the first thing the user scans, so its taxonomy is
+    /// curated rather than inherited. Every source category must land on
+    /// exactly one row — otherwise those apps become unreachable — every row
+    /// needs its own label and its own glyph, and the list must be shorter
+    /// than the nineteen buckets it replaces.
     #[test]
-    fn categories_map_onto_icons() {
-        for (name, glyph) in [
-            ("聊天社交", '\u{E8BD}'),
-            ("输入法", '\u{E765}'),
-            ("浏览器", '\u{E774}'),
-            ("下载工具", '\u{E896}'),
-            ("视频软件", '\u{E714}'),
-            ("办公软件", '\u{E8A5}'),
-            ("游戏", '\u{E7FC}'),
-        ] {
-            assert_eq!(category_glyph(name), glyph, "{name}");
+    fn curated_categories_cover_every_source_bucket_once() {
+        use crate::source::TENCNET_CATEGORIES;
+        for (_, name) in TENCNET_CATEGORIES {
+            let rows: Vec<&str> = CATEGORIES
+                .iter()
+                .filter(|d| d.aliases.contains(&name))
+                .map(|d| d.label)
+                .collect();
+            assert_eq!(
+                rows.len(),
+                1,
+                "「{}」应恰好属于一个分组，实际 {:?}",
+                name,
+                rows
+            );
         }
-        assert_eq!(category_glyph("某个没见过的分类"), NAV_GLYPH_CATEGORY);
+        let mut labels = std::collections::HashSet::new();
+        let mut glyphs = std::collections::HashSet::new();
+        for d in CATEGORIES {
+            assert!(labels.insert(d.label), "重复的分组「{}」", d.label);
+            assert!(glyphs.insert(d.glyph), "「{}」与别人共用图标", d.label);
+            assert!(
+                !d.classes.is_empty()
+                    && d.classes
+                        .iter()
+                        .all(|(c, id)| !c.is_empty() && !id.is_empty()),
+                "「{}」缺少数据源",
+                d.label
+            );
+        }
+        assert!(
+            CATEGORIES.len() <= 10,
+            "分组过多：{} 行侧边栏装不下",
+            CATEGORIES.len()
+        );
+        // 游戏 used to have no row at all (its apps were only reachable by
+        // search); the merged row has to keep them listed.
+        assert!(
+            CATEGORIES.iter().any(|d| d.aliases.contains(&"游戏")),
+            "游戏应用必须有入口"
+        );
+    }
+
+    fn row(id: &str, name: &str) -> crate::model::App {
+        crate::model::App {
+            id: id.into(),
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    /// A merged row fans out to several buckets; one slow or broken bucket
+    /// must cost its own rows, not the whole page.
+    #[test]
+    fn a_merged_row_keeps_the_buckets_that_answered() {
+        let results = vec![
+            Ok(vec![row("L1", "播放器甲"), row("L2", "播放器乙")]),
+            Err("超时".into()),
+            Ok(vec![row("L3", "音乐播放")]),
+        ];
+        let (apps, label) = AppState::merge_category_rows(results, "影音图像", Vec::new())
+            .expect("部分成功就该出页面");
+        assert_eq!(label, "影音图像");
+        assert_eq!(apps.len(), 3, "失败的那一桶只丢自己的行");
+        // Every row is relabelled to the sidebar label and credited to the
+        // store, so the page reads as one category instead of three buckets.
+        assert!(
+            apps.iter()
+                .all(|a| a.category.as_deref() == Some("影音图像"))
+        );
+        assert!(
+            apps.iter()
+                .all(|a| a.source.as_deref() == Some(crate::source::LENOVO))
+        );
+    }
+
+    /// The same app listed under two merged buckets appears once.
+    #[test]
+    fn a_merged_row_dedups_across_buckets() {
+        let results = vec![
+            Ok(vec![row("L1", "同一个软件")]),
+            Ok(vec![row("L9", "同一个软件")]),
+        ];
+        let (apps, _) = AppState::merge_category_rows(results, "影音图像", Vec::new()).unwrap();
+        assert_eq!(apps.len(), 1);
+    }
+
+    /// When every bucket fails the page falls back to the rows already in
+    /// memory (Tencent / GitHub); only a completely empty page is an error.
+    #[test]
+    fn a_merged_row_falls_back_to_memory_before_failing() {
+        let mut other = row("T1", "腾讯行");
+        other.dl_a = Some("https://example.com/a.exe".into());
+        other.category = Some("剪辑工具".into());
+        let (apps, _) =
+            AppState::merge_category_rows(vec![Err("网络错误".into())], "影音图像", vec![other])
+                .expect("内存里有行就不该报错");
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "腾讯行");
+
+        // Nothing anywhere: the failure has to reach the status line.
+        let err =
+            AppState::merge_category_rows(vec![Err("网络错误".into())], "影音图像", Vec::new());
+        assert!(err.is_err(), "空页面必须报错而不是装成加载成功");
     }
 
     #[test]

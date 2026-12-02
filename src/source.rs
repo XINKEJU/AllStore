@@ -29,7 +29,7 @@ pub const TENCENT: &str = "腾讯";
 /// Tencent category id → the category name the sidebar already uses (Lenovo's
 /// vocabulary). Keeping one shared label is what lets a category page mix both
 /// sources with a plain string comparison and no extra request.
-const TENCNET_CATEGORIES: [(u32, &str); 18] = [
+pub(crate) const TENCNET_CATEGORIES: [(u32, &str); 18] = [
     (1, "聊天社交"),
     (2, "输入法"),
     (3, "浏览器"),

@@ -155,6 +155,11 @@ pub struct ViewState {
     pub source_filter: Option<String>,
     #[serde(default)]
     pub active_nav: usize,
+    /// Label of the selected sidebar row. Indices move whenever the category
+    /// taxonomy is edited, and restoring a stale index drops the user on an
+    /// unrelated page, so the label is what the selection is restored from.
+    #[serde(default)]
+    pub nav_label: String,
     /// Indexed by `AppState::mode_slot`; 0 = browse, 1 = detail, etc.
     #[serde(default)]
     pub scroll: Vec<i32>,

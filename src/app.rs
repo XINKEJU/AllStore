@@ -2,7 +2,7 @@
 //!
 //! Layout uses a single set of spacing tokens and one shared hit-test so the
 //! rendering and the click targets can never drift apart.
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -832,6 +832,10 @@ pub struct AppState {
     /// curve's position every frame, so a "feels wrong" report can be checked
     /// against the actual trajectory.
     scroll_trace: bool,
+    /// Opt-in logo coverage probe (`ALLSTORE_ICON_LOG=1`): twice a second it
+    /// reports how many on-screen cards have no bitmap yet.
+    icon_probe: bool,
+    probe_window: Instant,
     frame_window: Instant,
     frame_count: u32,
     frame_total: f32,
@@ -899,6 +903,13 @@ pub struct AppState {
     list_epoch: u64,
     detail_epoch: u64,
     pending_icons: HashSet<String>,
+    /// URLs whose bytes could not be turned into a bitmap. Remembered for the
+    /// session so a card with a dead logo does not re-queue on every frame.
+    icon_failed: HashSet<String>,
+    /// Failed fetch/decode attempts and the earliest retry. A burst of 120
+    /// requests can hit a flaky CDN or a proxy hiccup; giving up on the first
+    /// error used to leave those cards as letter placeholders until restart.
+    icon_retry: HashMap<String, (u8, Instant)>,
     /// Decoded logos waiting for a GPU upload, drained a slice per frame.
     ///
     /// `CreateBitmap` costs about a millisecond per image, so uploading a
@@ -1053,6 +1064,8 @@ impl AppState {
             last_tick: Instant::now(),
             anim_running: false,
             frame_probe: std::env::var_os("ALLSTORE_FRAME_LOG").is_some(),
+            icon_probe: std::env::var_os("ALLSTORE_ICON_LOG").is_some(),
+            probe_window: Instant::now(),
             // Opt-in per-frame scroll trace (`ALLSTORE_SCROLL_TRACE=1`), the
             // same idea one level down: the wheel feel can be read off real
             // numbers instead of argued about. Checked once here — testing
@@ -1093,6 +1106,8 @@ impl AppState {
             list_epoch: 0,
             detail_epoch: 0,
             pending_icons: HashSet::new(),
+            icon_failed: HashSet::new(),
+            icon_retry: HashMap::new(),
             icon_inbox: VecDeque::new(),
             last_icon_queue: Instant::now(),
             taskbar: unsafe {
@@ -1525,24 +1540,72 @@ impl AppState {
         true
     }
 
+    /// Logos are fetched for what is on screen, and nothing else.
+    ///
+    /// Walking `apps` from index 0 was fine while a page held a few dozen
+    /// rows; with 851 rows it meant that after scrolling down a page the queue
+    /// was still working through rows the user had already passed, so the
+    /// cards on screen kept their letter placeholders. Appending the whole
+    /// list after the visible window fixed that but caused a worse problem:
+    /// every refill re-fetched rows that had just been evicted, the 400-entry
+    /// bitmap cache thrashed, and icons already on screen were thrown away
+    /// again. The viewport (plus the margin row `visible_card_range` adds) is
+    /// the only thing worth holding, and it is small enough that a refill
+    /// finishes in a couple of hundred milliseconds.
+    fn icon_want_list(&self) -> Vec<String> {
+        let (lo, hi) = self.visible_card_range(self.apps.len());
+        let hi = hi.min(self.apps.len());
+        let mut urls: Vec<String> = Vec::with_capacity(hi.saturating_sub(lo) + 16);
+        for a in &self.apps[lo.min(hi)..hi] {
+            if let Some(u) = a.logo_url() {
+                urls.push(u.to_string());
+            }
+        }
+        // The update list is small and always visible from its own page.
+        urls.extend(self.updates.iter().filter_map(|u| u.logo.clone()));
+        urls
+    }
+
+    /// Is this logo worth asking for right now?
+    fn icon_needed(&self, url: &str) -> bool {
+        if self.gfx.icons.contains_key(url)
+            || self.icon_failed.contains(url)
+            || self.pending_icons.contains(url)
+        {
+            return false;
+        }
+        match self.icon_retry.get(url) {
+            Some((_, at)) => Instant::now() >= *at,
+            None => true,
+        }
+    }
+
     /// Fetch logos through a small fixed worker pool. Spawning one thread per
     /// URL (28 at a time) saturated WinHTTP and made the first paint sluggish.
     pub fn queue_icons(&mut self) {
-        let mut urls: Vec<String> = self
-            .apps
-            .iter()
-            .filter_map(|a| a.logo_url().map(str::to_string))
-            .collect();
-        urls.extend(self.updates.iter().filter_map(|u| u.logo.clone()));
         let mut pending: Vec<String> = Vec::new();
-        for url in urls {
-            if self.gfx.icons.contains_key(&url) || !self.pending_icons.insert(url.clone()) {
+        for url in self.icon_want_list() {
+            if !self.icon_needed(&url) {
                 continue;
             }
+            self.pending_icons.insert(url.clone());
             pending.push(url);
-            if pending.len() >= 60 {
+            // One screen plus the margin row: a scrolled page fills in one
+            // pass, and the call never asks for rows the user cannot see.
+            if pending.len() >= 64 {
                 break;
             }
+        }
+        if self.icon_probe {
+            net::log(&format!(
+                "ICONQ apps={} have={} queued={} inflight={} retry={} failed={}",
+                self.apps.len(),
+                self.gfx.icons.len(),
+                pending.len(),
+                self.pending_icons.len(),
+                self.icon_retry.len(),
+                self.icon_failed.len()
+            ));
         }
         if pending.is_empty() {
             return;
@@ -1589,6 +1652,31 @@ impl AppState {
         }
     }
 
+    /// Pull logos for whatever the viewport shows right now.
+    ///
+    /// Runs on the frame clock: the throttle plus a cheap "anything missing?"
+    /// check over ~20 visible cards makes an already-complete screen free,
+    /// while a scrolled page starts fetching on the first frame instead of
+    /// waiting for the next wheel notch.
+    fn queue_visible_icons(&mut self) {
+        if self.last_icon_queue.elapsed() < Duration::from_millis(120) {
+            return;
+        }
+        let (lo, hi) = self.visible_card_range(self.apps.len());
+        let hi = hi.min(self.apps.len());
+        let mut missing = false;
+        for a in &self.apps[lo.min(hi)..hi] {
+            if a.logo_url().is_some_and(|url| self.icon_needed(url)) {
+                missing = true;
+                break;
+            }
+        }
+        if missing {
+            self.last_icon_queue = Instant::now();
+            self.queue_icons();
+        }
+    }
+
     /// Rebuild the chip row (names + counts) from the catalog. Called whenever
     /// the catalog changes shape, including after dead links are removed.
     fn recompute_sources(&mut self) {
@@ -1622,11 +1710,25 @@ impl AppState {
     /// screen (the worker finishing a category the user is looking at), so the
     /// filled-in result arrives without replaying the entry animation.
     fn set_apps_opts(&mut self, apps: Vec<App>, title: &str, animate: bool) {
+        // A refresh of the page already on screen must not yank the reader
+        // back to the top: the catalog lands a second or two after launch, and
+        // by then the list may already be scrolled halfway down.
+        let same_page = self.mode == Mode::Browse
+            && self.list_title == title
+            && !self.apps.is_empty()
+            && self.search.is_empty();
+        let keep_scroll = same_page && self.scroll_px() > 0.0;
+        let prev_scroll = self.scroll_px();
         self.catalog_all = apps;
         self.recompute_sources();
         self.apply_source_filter();
         self.list_title = title.to_string();
-        self.set_scroll(0);
+        if keep_scroll {
+            let max = self.max_scroll() as f32;
+            self.set_scroll(prev_scroll.min(max).round() as i32);
+        } else {
+            self.set_scroll(0);
+        }
         self.mode = Mode::Browse;
         self.loading = false;
         self.status = match &self.source_filter {
@@ -1841,6 +1943,9 @@ impl AppState {
         // the cost predictable, and the queue doubles as the "keep pacing"
         // signal so a batch still drains after the motion stops.
         self.pump_icon_inbox();
+        // Whatever the viewport shows should never wait for another wheel
+        // notch: the queue is refilled from the visible window each frame.
+        self.queue_visible_icons();
         let mut live = self.hover_anim.step(dt);
         self.nav_pill.set(self.nav_y(self.active_nav));
         live |= self.nav_pill.step_spring(dt, &mut self.nav_pill_v);
@@ -1928,11 +2033,30 @@ impl AppState {
         let start = Instant::now();
         let budget = Duration::from_micros(1500);
         let mut any = false;
+        let mut drained = 0;
+        let mut bad = 0;
         while let Some((key, px)) = self.icon_inbox.pop_front() {
-            any |= self.gfx.upload_icon(key, &px);
+            let ok = self.gfx.upload_icon(key, &px);
+            any |= ok;
+            if !ok {
+                bad += 1;
+            }
+            drained += 1;
             if start.elapsed() >= budget {
                 break;
             }
+        }
+        if drained > 0 && self.icon_probe {
+            net::log(&format!(
+                "ICONP drained={} left={} ok={} bad={} retry={} failed={} cost={:.2}ms",
+                drained,
+                self.icon_inbox.len(),
+                any,
+                bad,
+                self.icon_retry.len(),
+                self.icon_failed.len(),
+                start.elapsed().as_secs_f32() * 1000.0
+            ));
         }
         if any {
             self.invalidate();
@@ -2973,6 +3097,44 @@ impl AppState {
         self.draw_scrollbar(w, h);
         self.gfx.pop_clip();
         let t_scrollbar = Instant::now();
+
+        // Probe: how many of the cards on screen still lack their logo. Cheap
+        // (one hash lookup per visible card) and only runs with the env var.
+        if self.icon_probe && self.probe_window.elapsed() >= Duration::from_millis(500) {
+            self.probe_window = Instant::now();
+            let (lo, hi) = self.visible_card_range(self.apps.len());
+            let miss = self.apps[lo..hi]
+                .iter()
+                .filter(|a| {
+                    a.logo_url()
+                        .is_some_and(|u| !self.gfx.icons.contains_key(u))
+                })
+                .count();
+            let none = self.apps[lo..hi]
+                .iter()
+                .filter(|a| a.logo_url().is_none())
+                .count();
+            let sample: Vec<&str> = self.apps[lo..hi]
+                .iter()
+                .filter(|a| {
+                    a.logo_url()
+                        .is_some_and(|u| !self.gfx.icons.contains_key(u))
+                })
+                .take(3)
+                .map(|a| a.name.as_str())
+                .collect();
+            net::log(&format!(
+                "ICONVIS pos={:.0} range={}..{} vis={} miss={} nologo={} have={} which={:?}",
+                self.scroll_px(),
+                lo,
+                hi,
+                hi - lo,
+                miss,
+                none,
+                self.gfx.icons.len(),
+                sample
+            ));
+        }
 
         // Status bar: message on the left, live download progress in the
         // middle and a permanent shortcut into the download centre.
@@ -4339,6 +4501,10 @@ impl AppState {
                 }
                 self.sample_speeds();
                 self.housekeeping();
+                // Retries and any logo missed while the frame clock was idle
+                // get another chance here; the call is throttled and does only
+                // one hash lookup per visible card.
+                self.queue_visible_icons();
                 // Tooltips appear only after the pointer has settled on a
                 // control, so crossing a button does not flash text.
                 if self.hover_since.elapsed() >= Duration::from_millis(550) {
@@ -4545,13 +4711,6 @@ impl AppState {
                 // the float (no rounding) is what lets a small touchpad notch
                 // still move the list instead of collapsing to zero.
                 self.scroll_by(-(delta as f32), smooth);
-                // Cards are only given a logo when they come into view: the
-                // initial pass covers the first screen, scrolling pulls the
-                // next batch without ever firing 850 requests at once.
-                if self.last_icon_queue.elapsed() >= Duration::from_millis(400) {
-                    self.last_icon_queue = Instant::now();
-                    self.queue_icons();
-                }
                 self.request_frame();
                 Some(LRESULT(0))
             }
@@ -4835,11 +4994,41 @@ impl AppState {
             (WM_APP_ICON, Payload::IconBatch(items)) => {
                 // Queue only: the GPU upload happens on the next frame, inside
                 // `pump_icon_inbox`, so a batch never blocks the input loop.
+                let n = items.len();
+                let mut ok = 0;
                 for (key, px) in items {
                     self.pending_icons.remove(&key);
-                    if let Some(px) = px {
-                        self.icon_inbox.push_back((key, px));
+                    match px {
+                        Some(px) => {
+                            ok += 1;
+                            self.icon_inbox.push_back((key, px));
+                        }
+                        // Dead link or undecodable image. Retry soon after a
+                        // transient failure (a 120-request burst can meet a
+                        // proxy hiccup); give up after the third try so a
+                        // permanently dead URL is not fetched forever.
+                        None => {
+                            let attempts = self.icon_retry.get(&key).map_or(0, |(n, _)| *n) + 1;
+                            match icon_retry_delay(attempts) {
+                                Some(delay) => {
+                                    self.icon_retry
+                                        .insert(key, (attempts, Instant::now() + delay));
+                                }
+                                None => {
+                                    self.icon_retry.remove(&key);
+                                    self.icon_failed.insert(key);
+                                }
+                            }
+                        }
                     }
+                }
+                if self.icon_probe {
+                    net::log(&format!(
+                        "ICONB n={} ok={} inbox={}",
+                        n,
+                        ok,
+                        self.icon_inbox.len()
+                    ));
                 }
                 if !self.icon_inbox.is_empty() {
                     self.request_frame();
@@ -5136,6 +5325,18 @@ pub unsafe extern "system" fn wndproc(
         }
     }
     out
+}
+
+/// How long to wait before asking for a logo again after a failed fetch or
+/// decode. `None` means give up for this session: three attempts over a few
+/// seconds is enough to ride out a proxy hiccup, and a dead URL should not be
+/// hammered for as long as the window stays open.
+fn icon_retry_delay(attempt: u8) -> Option<Duration> {
+    match attempt {
+        1 => Some(Duration::from_millis(500)),
+        2 => Some(Duration::from_millis(3000)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -5685,6 +5886,20 @@ mod tests {
             hi - lo < 2.5,
             "refresh rate changed the easing curve: {reached:?}"
         );
+    }
+
+    #[test]
+    fn failed_logos_are_retried_twice_then_dropped() {
+        // One bad fetch used to leave a card as a letter placeholder until the
+        // app restarted, which is what made a whole page look unloaded.
+        let first = icon_retry_delay(1).expect("first failure retries");
+        let second = icon_retry_delay(2).expect("second failure retries");
+        assert!(
+            first < second,
+            "backoff must grow: {first:?} then {second:?}"
+        );
+        assert_eq!(icon_retry_delay(3), None, "third failure gives up");
+        assert_eq!(icon_retry_delay(9), None);
     }
 
     #[test]

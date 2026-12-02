@@ -240,6 +240,11 @@ pub struct Gfx {
     icon_layouts: HashMap<(u32, u32, u32, u32), TextLayout>,
     /// Insertion order for a real LRU instead of dropping every icon at once.
     icon_order: Vec<String>,
+    /// Last frame each logo was drawn on. Eviction follows this stamp, so the
+    /// cards the user is looking at survive even while the fetcher keeps
+    /// adding rows from elsewhere in an 851-app catalog.
+    icon_used: HashMap<String, u64>,
+    icon_tick: u64,
     pub pal: Palette,
     /// D2D scales DIPs by system DPI; keep physical size separate from layout.
     pub scale: f32,
@@ -310,6 +315,8 @@ impl Gfx {
                 icons: HashMap::new(),
                 icon_layouts: HashMap::new(),
                 icon_order: Vec::new(),
+                icon_used: HashMap::new(),
+                icon_tick: 0,
                 pal,
                 scale,
                 dpi: dpi_x,
@@ -356,6 +363,7 @@ impl Gfx {
             // Bitmaps and layouts belong to the old target / factory state.
             self.icons.clear();
             self.icon_order.clear();
+            self.icon_used.clear();
             self.layouts.clear();
             self.device_reset = true;
         }
@@ -392,6 +400,7 @@ impl Gfx {
             if self.icon_cap_px() != before {
                 self.icons.clear();
                 self.icon_order.clear();
+                self.icon_used.clear();
             }
         }
     }
@@ -464,13 +473,38 @@ impl Gfx {
         const LIMIT: usize = 400;
         if !self.icons.contains_key(&key) {
             if self.icon_order.len() >= LIMIT {
-                let drop: Vec<String> = self.icon_order.drain(..80).collect();
-                for k in drop {
-                    self.icons.remove(&k);
+                // Evict by last-drawn frame, not by insertion order. With an
+                // 851-app catalog the fetcher adds rows far off screen while
+                // the user scrolls; insertion order then threw away exactly
+                // the logos being looked at, and the next frame re-requested
+                // them — a permanent cycle of placeholders.
+                let mut aged: Vec<(u64, usize)> = self
+                    .icon_order
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (self.icon_used.get(k).copied().unwrap_or(0), i))
+                    .collect();
+                aged.sort_unstable();
+                aged.truncate(80);
+                let mut drop = vec![false; self.icon_order.len()];
+                for (_, i) in aged {
+                    drop[i] = true;
                 }
+                let mut kept = Vec::with_capacity(self.icon_order.len() - 80);
+                for (i, k) in self.icon_order.drain(..).enumerate() {
+                    if drop[i] {
+                        self.icons.remove(&k);
+                        self.icon_used.remove(&k);
+                    } else {
+                        kept.push(k);
+                    }
+                }
+                self.icon_order = kept;
             }
             self.icon_order.push(key.clone());
         }
+        self.icon_tick += 1;
+        self.icon_used.insert(key.clone(), self.icon_tick);
         self.icons.insert(key, bmp);
     }
 
@@ -940,11 +974,16 @@ impl Gfx {
         h
     }
 
-    pub fn bitmap(&self, key: &str, r: D2D_RECT_F) -> bool {
+    pub fn bitmap(&mut self, key: &str, r: D2D_RECT_F) -> bool {
         if let Some(bmp) = self.icons.get(key) {
+            // Stamp the draw so eviction keeps whatever is on screen.
+            self.icon_tick += 1;
+            let tick = self.icon_tick;
+            self.icon_used.insert(key.to_string(), tick);
+            let bmp = bmp.clone();
             unsafe {
                 self.rt.DrawBitmap(
-                    bmp,
+                    &bmp,
                     Some(&r as *const D2D_RECT_F),
                     1.0,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,

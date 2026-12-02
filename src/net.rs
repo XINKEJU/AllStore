@@ -1031,6 +1031,32 @@ pub fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&body).map_err(|e| format!("JSON：{}", e))
 }
 
+/// Fetch a small binary resource, refusing to buffer past `limit`. A package
+/// manifest is a few kilobytes; a body that keeps growing (a CDN serving the
+/// installer instead of the package, a huge embedded payload) must be cut off
+/// instead of filling memory to the brim.
+pub fn fetch_binary_limited(url: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut over = false;
+    let result = fetch_binary_stream(
+        url,
+        &mut |chunk: &[u8]| {
+            if out.len() as u64 + chunk.len() as u64 > limit {
+                over = true;
+                return false;
+            }
+            out.extend_from_slice(chunk);
+            true
+        },
+        &mut |_, _| {},
+    );
+    if over {
+        return Err(format!("返回内容超过 {} 上限", limit));
+    }
+    result?;
+    Ok(out)
+}
+
 /// GET with caller-chosen headers, keeping the final URL. GitHub's
 /// `releases/latest` answers with a redirect whose path *is* the tag, so the
 /// resolved address matters as much as the body.

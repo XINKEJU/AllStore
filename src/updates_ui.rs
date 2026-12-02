@@ -493,6 +493,61 @@ fn finalize(
     Ok(path)
 }
 
+/// Write bytes the app already holds into the download folder.
+///
+/// Some Chocolatey packages carry the installer inside the package instead of
+/// linking to it, so there is nothing to stream. The checks a streamed
+/// download goes through still apply: the file must look like a real package
+/// and must match the published digest when there is one.
+pub(crate) fn save_local_package(
+    name: &str,
+    bytes: &[u8],
+    ext: &str,
+    expected_hash: Option<&str>,
+) -> Result<String, String> {
+    let dir = crate::source::load_settings().download_dir();
+    write_package(&dir, name, bytes, ext, expected_hash)
+}
+
+pub(crate) fn write_package(
+    dir: &str,
+    name: &str,
+    bytes: &[u8],
+    ext: &str,
+    expected_hash: Option<&str>,
+) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err(format!("{} 的安装包为空", name));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建下载目录：{}", e))?;
+    let tmp = part_path(name, "choco:embedded")
+        .to_string_lossy()
+        .to_string();
+    std::fs::write(&tmp, bytes).map_err(|e| format!("无法写入临时文件：{}", e))?;
+    let mut probe = File::open(&tmp).map_err(|e| format!("无法校验安装包：{}", e))?;
+    if !looks_like_package(&mut probe, ext) {
+        drop(probe);
+        let _ = std::fs::remove_file(&tmp);
+        return Err("包内文件不是有效的安装程序".into());
+    }
+    drop(probe);
+    if let Some(want) = expected_hash
+        && let Err(e) = verify_hash(&tmp, want, name)
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let path = unique_path(dir, &sanitize(name), ext);
+    persist(&tmp, &path)?;
+    net::log(&format!(
+        "DOWNLOAD ok name={} bytes={} ext={} host=choco(embedded)",
+        name,
+        bytes.len(),
+        ext
+    ));
+    Ok(path)
+}
+
 impl AppState {
     pub(crate) fn show_updates(&mut self) {
         // Entering the page from the sidebar always shows the actionable list;

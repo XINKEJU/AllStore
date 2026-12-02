@@ -6,12 +6,14 @@
 mod app;
 mod badge;
 mod catcache;
+mod choco;
 mod contextmenu;
 mod downloads;
 mod fileicons;
 mod gfx;
 mod hash;
 mod iconcache;
+mod inflate;
 mod installed;
 mod library;
 mod model;

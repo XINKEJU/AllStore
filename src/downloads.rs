@@ -93,11 +93,14 @@ fn sleep_cancelable(secs: u64, cancel: &AtomicBool) -> bool {
     !cancel.load(Ordering::Relaxed)
 }
 
-/// Only a resolvable address can survive a restart. `gh:` and `ms:` are lazy
-/// addresses resolved at download time; dropping them here silently loses
-/// tasks the user already queued.
+/// Only a resolvable address can survive a restart. `gh:`, `ms:` and `choco:`
+/// are lazy addresses resolved at download time; dropping them here silently
+/// loses tasks the user already queued.
 fn is_restorable_url(url: &str) -> bool {
-    url.starts_with("http") || url.starts_with("gh:") || url.starts_with("ms:")
+    url.starts_with("http")
+        || url.starts_with("gh:")
+        || url.starts_with("ms:")
+        || url.starts_with("choco:")
 }
 
 pub(crate) const DL_ROW_H: f32 = 100.0;
@@ -693,30 +696,37 @@ impl AppState {
         self.save_downloads();
         self.invalidate();
         std::thread::spawn(move || {
-            // `gh:owner/repo` and `ms:PRODUCTID` are promises, not addresses:
-            // the current asset only exists at download time, so resolution
-            // runs here rather than during catalog building.
+            // `gh:owner/repo`, `ms:PRODUCTID` and `choco:PACKAGE` are promises,
+            // not addresses: the current asset only exists at download time, so
+            // resolution runs here rather than during catalog building.
             let mut url = url;
             let mut hash = hash;
-            if url.starts_with("gh:") || url.starts_with("ms:") {
+            if url.starts_with("gh:") || url.starts_with("ms:") || url.starts_with("choco:") {
                 post(
                     h,
                     crate::app::WM_APP_STATUS,
                     Payload::Status(format!("正在解析 {} 的最新安装包…", name)),
                 );
-                let resolved = if url.starts_with("ms:") {
-                    crate::msstore::resolve(&url)
-                } else {
-                    crate::source::resolve_github(&url).map(|u| (u, None))
-                };
-                match resolved {
-                    Ok((real, digest)) => {
+                match crate::source::resolve_lazy(&url) {
+                    Ok(crate::source::Lazy::Link(real, digest)) => {
                         url = real;
                         // Store digests change with every version, so a feed
                         // that pinned one must not outlive a fresh manifest.
                         if hash.is_none() {
                             hash = digest;
                         }
+                    }
+                    // Some Chocolatey packages ship the installer inside the
+                    // package itself; those bytes are written out here.
+                    Ok(crate::source::Lazy::Bytes { bytes, ext }) => {
+                        let result = crate::updates_ui::save_local_package(
+                            &name,
+                            &bytes,
+                            &ext,
+                            hash.as_deref(),
+                        );
+                        post(h, WM_APP_DL_DONE, Payload::DlDone { id, result });
+                        return;
                     }
                     Err(e) => {
                         post(h, WM_APP_DL_DONE, Payload::DlDone { id, result: Err(e) });

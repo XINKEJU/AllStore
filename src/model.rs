@@ -64,15 +64,16 @@ impl App {
     }
     pub fn download_url(&self) -> String {
         for u in [&self.dl_a, &self.dl_b] {
-            // `gh:owner/repo`, `ms:PRODUCTID` and `store:PRODUCTID` are
-            // promises, not addresses: the installer (or, for MSIX, the Store
-            // page) is resolved when the user asks for it (see `source`,
-            // `msstore` and `store`).
+            // `gh:owner/repo`, `ms:PRODUCTID`, `store:PRODUCTID` and
+            // `choco:PACKAGE` are promises, not addresses: the installer (or,
+            // for MSIX, the Store page) is resolved when the user asks for it
+            // (see `source`, `msstore`, `store` and `choco`).
             if let Some(s) = u
                 && (s.starts_with("http")
                     || s.starts_with("gh:")
                     || s.starts_with("ms:")
-                    || s.starts_with("store:"))
+                    || s.starts_with("store:")
+                    || s.starts_with("choco:"))
             {
                 return s.clone();
             }
@@ -82,7 +83,10 @@ impl App {
     /// True when the link is a placeholder that must be resolved before use.
     pub fn is_lazy_link(&self) -> bool {
         let url = self.download_url();
-        url.starts_with("gh:") || url.starts_with("ms:") || url.starts_with("store:")
+        url.starts_with("gh:")
+            || url.starts_with("ms:")
+            || url.starts_with("store:")
+            || url.starts_with("choco:")
     }
     pub fn score_text(&self) -> String {
         match &self.score {

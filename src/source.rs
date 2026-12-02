@@ -26,6 +26,36 @@ pub const TENCENT: &str = "腾讯";
 /// Microsoft Store shelf. Fetched through its own cache (see `store`) because
 /// a full refresh is ~45 requests and the result barely changes in a day.
 pub const STORE: &str = crate::store::NAME;
+/// Chocolatey Community Repository. Its listing is cheap (eight Atom pages),
+/// but a row is only a package name: the installer itself is extracted from
+/// the package when the user asks for it (see `choco`).
+pub const CHOCO: &str = crate::choco::NAME;
+
+/// Where a lazy link (`gh:`, `ms:`, `choco:`) finally points.
+pub enum Lazy {
+    /// A real address the streaming downloader can fetch, plus the digest the
+    /// source publishes for it when there is one.
+    Link(String, Option<String>),
+    /// Bytes the resolver already holds: a Chocolatey package that ships its
+    /// installer inside the `.nupkg` instead of linking to it.
+    Bytes { bytes: Vec<u8>, ext: String },
+}
+
+/// Resolve a promise-link into something installable. Runs on the download
+/// worker, never on the UI thread.
+pub fn resolve_lazy(spec: &str) -> Result<Lazy, String> {
+    if spec.starts_with("ms:") {
+        let (url, hash) = crate::msstore::resolve(spec)?;
+        return Ok(Lazy::Link(url, hash));
+    }
+    if spec.starts_with("choco:") {
+        return match crate::choco::resolve(spec)? {
+            crate::choco::Install::Link { url, hash } => Ok(Lazy::Link(url, hash)),
+            crate::choco::Install::Embedded { bytes, ext } => Ok(Lazy::Bytes { bytes, ext }),
+        };
+    }
+    resolve_github(spec).map(|url| Lazy::Link(url, None))
+}
 
 /// Tencent category ids shown on pc.qq.com. One request each; the API always
 /// returns the most popular 28 entries of a category regardless of `p`/`n`.
@@ -537,6 +567,9 @@ pub fn catalog(
     if on(STORE) {
         jobs.push(STORE.into());
     }
+    if on(CHOCO) {
+        jobs.push(CHOCO.into());
+    }
     for c in &settings.custom {
         if on(&c.name) {
             jobs.push(c.name.clone());
@@ -574,6 +607,11 @@ pub fn catalog(
                         github()
                     } else if name == STORE {
                         Ok(crate::store::cached())
+                    } else if name == CHOCO {
+                        // Only a verified shelf is served here; the first run
+                        // after a refresh warms it in the background and hands
+                        // the rows over when they land (`app::merge_shelf`).
+                        Ok(crate::choco::cached())
                     } else {
                         match settings.custom.iter().find(|c| &c.name == name) {
                             Some(c) => custom(c),
@@ -611,7 +649,7 @@ pub fn catalog(
             }
             // A cold Store shelf is expected on the first run of the day: it
             // warms itself in the background, so it is not a warning.
-            Ok(_) if name == STORE => {}
+            Ok(_) if name == STORE || name == CHOCO => {}
             Ok(_) => warnings.push(format!("{} 源没有返回任何应用", name)),
             Err(e) => {
                 net::log(&format!("SOURCE {} FAIL {}", name, e));

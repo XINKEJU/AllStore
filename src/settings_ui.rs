@@ -24,13 +24,16 @@ use crate::source::{self, Theme};
 
 /// Built-in feeds in the order they are listed. The label comes from the
 /// settings file's display name, which is exactly what `disabled` stores.
-const BUILTIN: [(&str, &str); 4] = [
+const BUILTIN: [(&str, &str); 5] = [
     ("联想应用商店", source::LENOVO),
     ("腾讯软件中心", source::TENCENT),
     ("GitHub 开源软件", source::GITHUB),
     // The Store shelf is Microsoft-signed end to end, which is why it is the
     // one feed a cautious user should never have to switch off.
     ("微软商店", source::STORE),
+    // Community-moderated packages; the installer always comes from the
+    // vendor's own CDN, never from a mirror.
+    ("Chocolatey 社区源", source::CHOCO),
 ];
 
 const HEADER_H: f32 = 30.0;

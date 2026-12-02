@@ -2,11 +2,49 @@
 
 <img src="assets/icon.png" width="96" alt="AllStore icon">
 
-> **AllStore**（原 MindosShop）—— 聚合联想、腾讯、GitHub 与微软商店四个内置来源的原生 Windows 软件商店，1473 款应用，单文件约 1 MB。
+> **AllStore**（原 MindosShop）—— 聚合联想、腾讯、GitHub、微软商店与 Chocolatey 五个内置来源的原生 Windows 软件商店，1610 款应用，单文件约 1 MB。
 
-一个纯净、轻量的原生 Windows 应用商店客户端。数据来自联想应用商店与腾讯软件中心的公开内容接口、GitHub Release，以及**微软商店官方接口**（可再加自定义 JSON 源）；**不含**广告、运营位、捆绑推荐、热搜推广词与遥测上报。
+一个纯净、轻量的原生 Windows 应用商店客户端。数据来自联想应用商店与腾讯软件中心的公开内容接口、GitHub Release、**微软商店官方接口**，以及 **Chocolatey 社区仓库**（可再加自定义 JSON 源）；**不含**广告、运营位、捆绑推荐、热搜推广词与遥测上报。
 
-当前版本：**0.19.0**
+当前版本：**0.20.0**
+
+## 0.20.0：接入 Chocolatey 社区仓库（244 个包逐个验过才上架）
+
+目录从 1473 款涨到 **1610 款**。这一版的重点不是"多接一个源"，而是**一个包名不等于一个能装的程序**。
+
+### 为什么不能照抄列表
+
+Chocolatey 的社区仓库是 NuGet v2 的 OData 接口，列一遍只用 8 个请求。但它的条目是**包**，不是安装程序：
+
+- `7zip` 是元包，依赖 `7zip.install`，真正的 `7zip_x64.exe` **藏在 .nupkg 里面**
+- `GoogleChrome` 的包体里只有一段 `chocolateyInstall.ps1`，`$packageArgs` 里写着厂商 MSI 的两个地址（32/64 位）和各自的 SHA-256
+- `curl`、`jq`、`vim`、`ffmpeg` 这类命令行工具是 **zip 解包 + shim**，本客户端没有 `choco install`，点了也只能失败
+
+所以首次列出的 320 个里只有 244 个是"产品包"（去掉 `.install` / `.portable` / `chocolatey-*` / `KB*` / VC++ 运行库）。**这 244 个必须逐个验证**，否则四分之一以上的卡片点了会报错——这正是 0.19.0 里"图标点了没反应"那类问题的翻版。
+
+### 验证做了什么
+
+- **解析链**：取最新 `.nupkg` → 读包里每个 `.ps1` → 挑出真正的安装包地址（优先 x64，跳过 ARM / zip / portable / 模板变量 `$version`）→ 没有就找内嵌的 exe/msi → 都没有就顺着 `.install` 依赖再走一层
+- **摘要按 key 配对，不按距离猜**：`url` 配 `checksum`、`url64bit` 配 `checksum64`。按"就近取一个 64 位十六进制串"会把 32 位的摘要贴到 64 位文件上，结果是**好包被自己的校验拦下**
+- **实测 244 个包：116 个直链 + 46 个内嵌 + 82 个不可装**。不可装的直接不进目录，货架从 244 收到 162，再与另外四个源按名字去重（Chrome、Firefox、VLC 等本来就收录过），最终 **+137 款**
+- **验证不挡首屏**：列表先落盘、先上架（启动 5 秒后可见），验证在独立线程里跑（本机这条线路每个请求 1–5 秒，244 个约 3.5 分钟），进度写在状态栏。**每 16 个判定落盘一次**，中途关掉应用不会白跑；下次启动接着验没验过的
+- **验完就把不合格的行从界面上摘掉**（`SHELF pruned source=Chocolatey removed=N`），而不是等下次启动——本次实测摘掉 20 行，总数 1630 → 1610
+
+### 下载
+
+- 直链条目点下载时直接用验证阶段缓存的地址与摘要，省掉一次解析
+- 内嵌条目在下载线程里把 nupkg 里的可执行文件读出来，**落到下载目录并做和流式下载同样的检查**（PE / MSI 文件头、来源摘要、同名去重、跨卷空间）
+- 失败信息说得清楚："只提供脚本或压缩包，没有可直接运行的安装程序"，而不是一个空白错误
+
+### 零新增依赖
+
+`.nupkg` 是普通 ZIP，ZIP 里的 deflate 是**裸流**（没有 zlib 头）。为了不引入 `zip`/`flate2`，手写了两小块：`src/inflate.rs`（RFC 1951 解码器，固定/动态哈夫曼 + 存储块，64 MB 输出上限防 zip 炸弹，用 NIST 与 zlib 生成的向量对齐）和 `src/choco.rs` 里的中央目录读取（约 120 行）。exe 仍是一张单文件，未引入任何第三方链接。
+
+### 验证
+
+- `CHOCO fetched apps=320 installable=162`、`CHOCO verified newly=244 installable=162`、`SHELF pruned source=Chocolatey removed=20`
+- 真实下载路径：`choco:googlechrome` → `googlechromestandaloneenterprise64.msi`（带 64 位摘要）；`choco:7zip` → 元包 → `7zip.install` → 内嵌 `7zip_x64.exe` 1 659 704 字节，落盘后 `MZ` 头校验通过
+- 163 tests / clippy / fmt 全绿
 
 ## 0.19.0：接入微软商店目录，「我的软件」拿回真实图标
 
@@ -380,7 +418,7 @@ MSI 用 WiX v5 构建（`installer/allstore.wxs`，`tools/build_msi.ps1` 一条�
 | 窗口 | `CreateWindowExW` + 消息循环，DWM Mica / 沉浸式暗色，最小窗口尺寸约束，per-monitor DPI v2 |
 | 渲染 | Direct2D 硬件加速 + **DirectWrite TextLayout 实测排版** + WIC 解码图标；画刷/文本布局/行高缓存、单行省略号裁剪、图标 LRU 预缩放、轴对齐裁剪、设备丢失自动重建 |
 | 网络 | WinHTTP（复用系统 TLS 根证书与系统代理），显式处理 HTTP 状态码与重定向；图标下载的 6 线程固定工作池 |
-| 数据 | serde_json，仅解析白名单内容接口；多源聚合（联想 / 腾讯 / GitHub / 微软商店 WPM / 自定义 JSON）统一映射为同一模型；HTML 简介统一清洗为纯文本 |
+| 数据 | serde_json，仅解析白名单内容接口；多源聚合（联想 / 腾讯 / GitHub / 微软商店 WPM / Chocolatey / 自定义 JSON）统一映射为同一模型；HTML 简介统一清洗为纯文本 |
 | 下载 | 独立任务队列（`downloads.rs`）：流式写盘、实时进度、网络/写盘双路速度、36 秒柱状图 + 趋势折线、暂停/继续、Range 断点续传、任务落盘、3 并发调度 + 自动重试退避、打开所在文件夹 |
 | 更新 | 读取卸载项注册表 + **本地**比对商店目录版本（`installed.rs` / `update.rs`），目录快照缓存 + 进入页面/激活窗口时自动重扫描 |
 | 并发 | `std::thread` + `PostMessage`，请求带序号以丢弃过期响应 |
@@ -398,6 +436,7 @@ MSI 用 WiX v5 构建（`installer/allstore.wxs`，`tools/build_msi.ps1` 一条�
 | 腾讯 | 公开 JSON `softlistcgi.php` | 免 token，18 个分类各取热门 28 款，直链走 `webcdn.m.qq.com` 并实测支持 `Range` |
 | GitHub | Release 页 / REST API（0.10.0 新增） | 开源软件货架，121 款全部实测有 `.exe` / `.msi`，链接在点下载时才解析 |
 | 微软商店 WPM | `storeedgefd.dsx.mp.microsoft.com/v9.0/packageManifests/{id}`（可选） | 非打包 Win32 应用；目录只存 `ms:PRODUCTID`，点下载时才解析安装包与 SHA-256，MSIX/APPX 自动跳过 |
+| Chocolatey | `community.chocolatey.org/api/v2`（OData，0.20.0 新增） | 社区仓库里下载量最高的 320 个包；只有**验证过能装**的才上架，目录存 `choco:包名`，安装包地址与摘要从 `.nupkg` 的脚本里解析 |
 | 自定义 | 任意 HTTPS JSON 数组 | 内网分发 / 自建目录，字段 `name` `version` `url` `size` `logo` `desc` `category`，可选 `hash` / `sha256`（64 位十六进制，落盘后校验）；`url` 也可写 `ms:PRODUCTID` |
 
 - 合并时按归一化名称去重（保留元数据更全的那条），实测 **联想 + 腾讯 + GitHub = 851 款应用**（联想 341 / 腾讯 395 / GitHub 115，重名的 6 款并入联想行），上一版单源为 246 款
@@ -647,6 +686,7 @@ python tools\convert_msstore.py --queries-file names.txt --fetch-versions --out 
 - `/appstorecontents/app/details_new` — 应用详情
 - 应用图标 CDN、安装包下载直链
 - `https://s.pcmgr.qq.com/tapi/web/softlistcgi.php` — 腾讯软件中心公开榜单（可选源，可在 `sources.json` 关闭）
+- `https://community.chocolatey.org/api/v2` — Chocolatey 社区仓库目录与 `.nupkg` 包体（可选源）；安装包本身始终来自厂商自己的下载地址
 - 用户自行填写的自定义源 URL（默认没有）
 
 **从不请求**：开屏广告、首页运营横幅、`op_recommend_contents`、`system/parameter`（捆绑推荐总闸）、`search_box`（付费热搜词）、`guess/likes`、AI 打点 `pc-fe-ai.lenovomm.cn`、遥测信标 `fsr.lenovomm.com`。搜索结果中 `isAdvert: true` 的条目在解析层直接丢弃。更新检查复用上面的分类/列表接口，不新增任何接口。
@@ -670,7 +710,7 @@ python tools\convert_msstore.py --queries-file names.txt --fetch-versions --out 
 - 下载安装：WinHTTP 流式写盘到 `Downloads`，临时包 + PE / MSI / ZIP 文件头校验（拒绝伪装成安装包的 HTML）
 - **软件更新**：左侧「软件更新」页，支持检查更新 / 单个更新 / 全部更新 / 忽略；版本号分段比较（忽略构建标记误报）、同名取最新版本、中英文名称归一化匹配、结果缓存；安装完新版本自动从待更新列表移除
 - **实时速度图**：下载管理页顶部 36 秒窗口，网络 / 写盘瞬时柱状图 + 平滑趋势折线、峰值与累计传输量
-- **多源聚合**：联想 / 腾讯 / GitHub / 微软商店 WPM / 自定义 JSON 源合并去重，横幅来源标签一键筛选
+- **多源聚合**：联想 / 腾讯 / GitHub / 微软商店 WPM / Chocolatey / 自定义 JSON 源合并去重，横幅来源标签一键筛选
 - **断点续传**：暂停 / 继续、重启后从残包继续、失败自动重试（2 次退避）
 - **我的软件**：列出全部已安装软件，支持打开 / 定位 / 卸载 / 一键更新
 - **设置页**：内置源开关、自定义 JSON 源（最多 8 个）、下载目录、同时下载数（1/2/3/5）、主题（跟随系统 / 浅色 / 深色），改完即存、立即生效
@@ -687,7 +727,7 @@ python tools\convert_msstore.py --queries-file names.txt --fetch-versions --out 
 cargo build --release
 # 产物：target\release\allstore.exe（图标与版本信息由 build.rs 写入）
 
-cargo test                           # 111 个单元测试（布局几何、文本测量、搜索光标、速度采样、更新重扫描、多源聚合、GitHub 选包、微软商店清单选包、死链判定、弹簧收敛与滚动夹取、高刷步长、可见卡片范围、代理与磁盘检查、SHA-256 向量与摘要校验、版本比较、解析回归）
+cargo test                           # 163 个单元测试（布局几何、文本测量、搜索光标、速度采样、更新重扫描、多源聚合、GitHub 选包、微软商店清单选包、Chocolatey 包解析与 ZIP/DEFLATE 解压、死链判定、弹簧收敛与滚动夹取、高刷步长、可见卡片范围、代理与磁盘检查、SHA-256 向量与摘要校验、版本比较、解析回归）
 cargo test -- --ignored --nocapture  # 13 个联网冒烟测试（302 / 真实下载 / 进度头 / 断点续传 / 腾讯源 / 多源合并 / 更新匹配 / 商店清单解析 / Range 兜底探测）
 cargo clippy --all-targets           # 零警告
 cargo fmt --check

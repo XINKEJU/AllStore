@@ -347,8 +347,12 @@ pub enum Payload {
     /// Shell icons for installed executables, keyed `lib:<path>`. `None` means
     /// that row has no drawable icon and keeps its letter tile.
     LibIcons(Vec<(String, Option<gfx::DecodedIcon>)>),
-    /// Store rows that arrived after the catalog was painted.
-    Shelf(Vec<App>),
+    /// Rows that arrived after the catalog was painted, with the display name
+    /// of the source they belong to (the Store shelf, the Chocolatey listing).
+    Shelf(String, Vec<App>),
+    /// A source's complete, re-verified shelf: rows it did not return are
+    /// removed from the pages already on screen.
+    ShelfPrune(String, Vec<App>),
     Detail(Result<Detail, String>, u64),
     /// Download links that answered 404/410 and must leave the catalog.
     /// A failed download with a replacement link found on another source.
@@ -1749,7 +1753,7 @@ impl AppState {
     /// minutes to add rows nobody has scrolled to yet is the wrong trade. Rows
     /// the catalog already carries are skipped (same product, another source)
     /// and the scroll offset survives.
-    pub(crate) fn merge_store_shelf(&mut self, rows: Vec<App>) {
+    pub(crate) fn merge_shelf(&mut self, source: &str, rows: Vec<App>) {
         if rows.is_empty() {
             return;
         }
@@ -1799,9 +1803,66 @@ impl AppState {
         };
         self.set_apps_opts(rows, &title, false);
         self.status = format!(
-            "{}  ·  新增 {} 款微软商店应用  ·  共 {} 款",
+            "{}  ·  新增 {} 款{}应用  ·  共 {} 款",
             title,
             added,
+            source,
+            self.apps.len()
+        );
+    }
+
+    /// Replace everything one source contributed with a re-verified list.
+    ///
+    /// The Chocolatey pass proves which packages actually install something.
+    /// Rows it rejected have to leave the page that is already on screen, not
+    /// just the next launch: a card that fails on click is worse than a card
+    /// that was never shown.
+    pub(crate) fn prune_source_shelf(&mut self, source: &str, keep: &[App]) {
+        let ids: HashSet<&str> = keep.iter().map(|a| a.id.as_str()).collect();
+        let before = self.home.len();
+        self.home
+            .retain(|a| a.origin() != source || ids.contains(a.id.as_str()));
+        self.update_catalog
+            .retain(|a| a.origin() != source || ids.contains(a.id.as_str()));
+        let removed = before.saturating_sub(self.home.len());
+        if removed == 0 {
+            return;
+        }
+        net::log(&format!(
+            "SHELF pruned source={} removed={} total={}",
+            source,
+            removed,
+            self.home.len()
+        ));
+        // A search result is a snapshot of the query: pruning it underneath
+        // the user would look like the search changed its mind.
+        if self.mode != Mode::Browse || !self.search.is_empty() {
+            self.invalidate();
+            return;
+        }
+        let title = self.list_title.clone();
+        let rows: Vec<App> = if self.active_nav == 0 {
+            self.home.clone()
+        } else {
+            let cats = self
+                .nav
+                .get(self.active_nav)
+                .map(|n| n.cats.clone())
+                .unwrap_or_default();
+            self.home
+                .iter()
+                .filter(|a| {
+                    a.category
+                        .as_deref()
+                        .is_some_and(|c| cats.iter().any(|k| k == c))
+                })
+                .cloned()
+                .collect()
+        };
+        self.set_apps_opts(rows, &title, false);
+        self.status = format!(
+            "已隐藏 {} 款无法直接安装的软件包  ·  共 {} 款",
+            removed,
             self.apps.len()
         );
     }
@@ -5219,8 +5280,11 @@ impl AppState {
                     self.request_frame();
                 }
             }
-            (WM_APP_SHELF, Payload::Shelf(rows)) => {
-                self.merge_store_shelf(rows);
+            (WM_APP_SHELF, Payload::Shelf(source, rows)) => {
+                self.merge_shelf(&source, rows);
+            }
+            (WM_APP_SHELF, Payload::ShelfPrune(source, rows)) => {
+                self.prune_source_shelf(&source, &rows);
             }
             (WM_APP_LIB_ICON, Payload::LibIcons(items)) => {
                 // The pixels join the same upload queue as the store logos, so
@@ -5513,8 +5577,57 @@ pub fn start_load(hwnd_usize: usize) {
             if let Ok(rows) = crate::store::catalog(&mut tick)
                 && !rows.is_empty()
             {
-                post(hwnd_usize, WM_APP_SHELF, Payload::Shelf(rows));
+                post(
+                    hwnd_usize,
+                    WM_APP_SHELF,
+                    Payload::Shelf(crate::store::NAME.to_string(), rows),
+                );
             }
+        }
+        // Chocolatey is verified rather than trusted: a package name only
+        // becomes a row once its manifest yields a real installer, and that
+        // probe is ~220 small requests. It runs on its own thread so the two
+        // shelves warm in parallel instead of queueing behind each other.
+        let choco_on = !crate::source::load_settings()
+            .disabled
+            .iter()
+            .any(|d| d == crate::choco::NAME);
+        if choco_on && !crate::choco::is_complete() {
+            let h = hwnd_usize;
+            std::thread::spawn(move || {
+                let mut tick = |done: usize, total: usize| {
+                    if done == total || done.is_multiple_of(8) {
+                        post(
+                            h,
+                            WM_APP_STATUS,
+                            Payload::Status(format!("正在校验社区软件包 {}/{}…", done, total)),
+                        );
+                    }
+                };
+                // Nothing cached at all: paint the name list first, then spend
+                // the verification time behind a shelf that is already usable.
+                if crate::choco::cached().is_empty()
+                    && let Ok(rows) = crate::choco::refresh_listing(&mut tick)
+                    && !rows.is_empty()
+                {
+                    post(
+                        h,
+                        WM_APP_SHELF,
+                        Payload::Shelf(crate::choco::NAME.to_string(), rows),
+                    );
+                }
+                if let Ok(rows) = crate::choco::catalog(&mut tick)
+                    && !rows.is_empty()
+                {
+                    // Everything this source did not return is a package that
+                    // cannot be installed here, so it leaves the page too.
+                    post(
+                        h,
+                        WM_APP_SHELF,
+                        Payload::ShelfPrune(crate::choco::NAME.to_string(), rows),
+                    );
+                }
+            });
         }
     });
 }

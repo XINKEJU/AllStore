@@ -213,7 +213,6 @@ pub struct Gfx {
     // Kept alive so the D2D factory COM object is not released early.
     pub factory: ID2D1Factory,
     pub dwrite: IDWriteFactory,
-    pub wic: IWICImagingFactory,
     pub rt: ID2D1HwndRenderTarget,
     hwnd: HWND,
     /// Alignment is part of the key: `center_text` used to mutate a shared
@@ -259,9 +258,6 @@ impl Gfx {
                 .map_err(|e| format!("D2D1CreateFactory: {}", e))?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory: {}", e))?;
-            let wic: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|e| format!("WIC factory: {}", e))?;
             let rt_props = D2D1_RENDER_TARGET_PROPERTIES::default();
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd,
@@ -294,7 +290,6 @@ impl Gfx {
             Ok(Self {
                 factory,
                 dwrite,
-                wic,
                 rt,
                 hwnd,
                 formats: HashMap::new(),
@@ -956,70 +951,26 @@ impl Gfx {
 
     /// Decode PNG/JPEG bytes through WIC into a premultiplied BGRA D2D bitmap.
     pub fn decode_icon(&self, bytes: &[u8]) -> Option<ID2D1Bitmap> {
+        let px = decode_pixels(bytes, self.icon_cap_px())?;
+        self.bitmap_from_pixels(&px)
+    }
+
+    /// Upload raw pixels on the render thread: the expensive WIC decode
+    /// already happened on a worker, so only the GPU upload remains.
+    pub fn upload_icon(&mut self, key: String, px: &DecodedIcon) -> bool {
+        match self.bitmap_from_pixels(px) {
+            Some(bmp) => {
+                self.put_icon(key, bmp);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Turn decoded pixels into a D2D bitmap. Must run on the render thread —
+    /// `CreateBitmap` belongs to the device — but is near-instant.
+    fn bitmap_from_pixels(&self, px: &DecodedIcon) -> Option<ID2D1Bitmap> {
         unsafe {
-            let stream = self.wic.CreateStream().ok()?;
-            stream.InitializeFromMemory(bytes).ok()?;
-            let istream: IStream = stream.cast().ok()?;
-            let decoder = self
-                .wic
-                .CreateDecoderFromStream(&istream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-                .ok()?;
-            let frame = decoder.GetFrame(0).ok()?;
-            let frame_src: IWICBitmapSource = frame.cast().ok()?;
-            let mut raw_w = 0u32;
-            let mut raw_h = 0u32;
-            frame_src.GetSize(&mut raw_w, &mut raw_h).ok()?;
-            if raw_w == 0 || raw_h == 0 || raw_w > 4096 || raw_h > 4096 {
-                return None;
-            }
-            // Downscale before uploading to the GPU so a 2048x2048 GIF cannot
-            // eat 16 MB of VRAM, and so the cache holds only what the current
-            // display actually draws (see `icon_cap_px`).
-            let max = self.icon_cap_px();
-            let (tw, th) = if raw_w.max(raw_h) > max {
-                let s = max as f32 / raw_w.max(raw_h) as f32;
-                (
-                    (raw_w as f32 * s).ceil() as u32,
-                    (raw_h as f32 * s).ceil() as u32,
-                )
-            } else {
-                (raw_w, raw_h)
-            };
-            let scaled: Option<IWICBitmapSource> = if (tw, th) != (raw_w, raw_h) {
-                let scaler = self.wic.CreateBitmapScaler().ok()?;
-                scaler
-                    .Initialize(
-                        &frame_src,
-                        tw.max(1),
-                        th.max(1),
-                        WICBitmapInterpolationModeFant,
-                    )
-                    .ok()?;
-                Some(scaler.cast().ok()?)
-            } else {
-                None
-            };
-            let source: &IWICBitmapSource = scaled.as_ref().unwrap_or(&frame_src);
-            let conv = self.wic.CreateFormatConverter().ok()?;
-            conv.Initialize(
-                source,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeMedianCut,
-            )
-            .ok()?;
-            let src: IWICBitmapSource = conv.cast().ok()?;
-            let mut width = 0u32;
-            let mut height = 0u32;
-            src.GetSize(&mut width, &mut height).ok()?;
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let stride = width * 4;
-            let mut buf = vec![0u8; (stride * height) as usize];
-            src.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
             let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1030,12 +981,110 @@ impl Gfx {
             };
             let bmp = self
                 .rt
-                .CreateBitmap(D2D_SIZE_U { width, height }, None, 0, &props)
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: px.width,
+                        height: px.height,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
                 .ok()?;
-            bmp.CopyFromMemory(None, buf.as_ptr() as *const c_void, stride)
+            bmp.CopyFromMemory(None, px.buf.as_ptr() as *const c_void, px.stride)
                 .ok()?;
             Some(bmp)
         }
+    }
+}
+
+/// Raw premultiplied BGRA pixels, decoded off the UI thread so a fully cached
+/// cold start does not serialize ~850 WIC decodes through the message pump —
+/// that staggered popping is what read as "icons reload every launch".
+pub struct DecodedIcon {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub buf: Vec<u8>,
+}
+
+/// WIC decode-to-pixels, usable from any thread: the factory is created per
+/// call on an MTA-initialized worker, and nothing here touches the render
+/// target. `cap_px` bounds the larger side (see [`icon_cap_for`]).
+pub fn decode_pixels(bytes: &[u8], cap_px: u32) -> Option<DecodedIcon> {
+    unsafe {
+        // Worker threads have no COM apartment; MTA fits fire-and-forget use
+        // and a balancing CoUninitialize on thread exit adds nothing.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let istream: IStream = stream.cast().ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&istream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let frame_src: IWICBitmapSource = frame.cast().ok()?;
+        let mut raw_w = 0u32;
+        let mut raw_h = 0u32;
+        frame_src.GetSize(&mut raw_w, &mut raw_h).ok()?;
+        if raw_w == 0 || raw_h == 0 || raw_w > 4096 || raw_h > 4096 {
+            return None;
+        }
+        // Downscale before uploading to the GPU so a 2048x2048 GIF cannot
+        // eat 16 MB of VRAM, and so the cache holds only what the current
+        // display actually draws (see `icon_cap_px`).
+        let (tw, th) = if raw_w.max(raw_h) > cap_px {
+            let s = cap_px as f32 / raw_w.max(raw_h) as f32;
+            (
+                (raw_w as f32 * s).ceil() as u32,
+                (raw_h as f32 * s).ceil() as u32,
+            )
+        } else {
+            (raw_w, raw_h)
+        };
+        let scaled: Option<IWICBitmapSource> = if (tw, th) != (raw_w, raw_h) {
+            let scaler = wic.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(
+                    &frame_src,
+                    tw.max(1),
+                    th.max(1),
+                    WICBitmapInterpolationModeFant,
+                )
+                .ok()?;
+            Some(scaler.cast().ok()?)
+        } else {
+            None
+        };
+        let source: &IWICBitmapSource = scaled.as_ref().unwrap_or(&frame_src);
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            source,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )
+        .ok()?;
+        let src: IWICBitmapSource = conv.cast().ok()?;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        src.GetSize(&mut width, &mut height).ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let stride = width * 4;
+        let mut buf = vec![0u8; (stride * height) as usize];
+        src.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
+        Some(DecodedIcon {
+            width,
+            height,
+            stride,
+            buf,
+        })
     }
 }
 

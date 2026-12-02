@@ -227,8 +227,12 @@ const NAV_WHEEL_STEP: f32 = 54.0;
 /// wheel turns barely move the page".
 const WHEEL_FRICTION: f32 = 9.0;
 const WHEEL_NOTCH_IMPULSE: f32 = 1200.0;
-/// Cap for a fast spin, so a wild flick coasts ~700 DIP, not forever.
-const WHEEL_VEL_MAX: f32 = 7000.0;
+/// Cap for a fast spin. Sized against the "not following the hand" complaint:
+/// at 7000 DIP/s the list flew at ~83 rows per second and still coasted long
+/// after the wheel stopped, so fast scrolling read as out of control. 3600
+/// caps the page at ~43 rows/s while rolling and a ~363 DIP (~4 rows) glide
+/// once it stops — fast, but the page still lands where the hand expects.
+const WHEEL_VEL_MAX: f32 = 3600.0;
 /// Below this speed the coast is over — stop the clock instead of creeping.
 /// 80 DIP/s is about one device pixel per frame at 60 fps: the tail below it
 /// is invisible, so cutting it there makes the stop land crisply instead of
@@ -331,10 +335,9 @@ pub enum Payload {
     Data(Result<(String, Vec<ClassGroup>, Vec<App>), String>, u64),
     /// (result, epoch) — stale responses from rapid navigation are discarded.
     List(Result<(Vec<App>, String), String>, u64),
-    Icon {
-        key: String,
-        bytes: Vec<u8>,
-    },
+    /// A batch of logos already decoded on worker threads. `None` marks a
+    /// fetch/decode failure: keep the placeholder and retry next launch.
+    IconBatch(Vec<(String, Option<gfx::DecodedIcon>)>),
     Detail(Result<Detail, String>, u64),
     /// Download links that answered 404/410 and must leave the catalog.
     /// A failed download with a replacement link found on another source.
@@ -1245,9 +1248,11 @@ impl AppState {
         let workers = pending.len().min(6);
         let queue = Arc::new(Mutex::new(VecDeque::from(pending)));
         let h = self.hwnd_usize();
+        let cap = self.gfx.icon_cap_px();
         for _ in 0..workers {
             let q = Arc::clone(&queue);
             std::thread::spawn(move || {
+                let mut batch: Vec<(String, Option<gfx::DecodedIcon>)> = Vec::new();
                 loop {
                     let next = q.lock().ok().and_then(|mut g| g.pop_front());
                     let Some(url) = next else { break };
@@ -1262,7 +1267,21 @@ impl AppState {
                             bytes
                         }
                     };
-                    post(h, WM_APP_ICON, Payload::Icon { key: url, bytes });
+                    // Decode off the UI thread: ~850 WIC decodes serialized
+                    // through the message pump made every cold start look
+                    // like a fresh download even when everything was cached.
+                    // Failures post as None and keep the placeholder.
+                    batch.push((url, gfx::decode_pixels(&bytes, cap)));
+                    if batch.len() >= 24 {
+                        post(
+                            h,
+                            WM_APP_ICON,
+                            Payload::IconBatch(std::mem::take(&mut batch)),
+                        );
+                    }
+                }
+                if !batch.is_empty() {
+                    post(h, WM_APP_ICON, Payload::IconBatch(batch));
                 }
             });
         }
@@ -3974,10 +3993,17 @@ impl AppState {
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                // A classic mouse notch is an exact ±WHEEL_DELTA multiple;
-                // touchpads stream arbitrary fractions of it. Multiples glide
-                // to an accumulated target, fractions follow the finger.
-                let smooth = !Self::delta_is_notch(delta);
+                // Mouse input synthesized from touch / pointer input (precision
+                // touchpad panning) carries the 0xFF515700 signature in
+                // GetMessageExtraInfo; a physical wheel never does. Judging by
+                // the source — not just the delta — keeps a fast touchpad flick
+                // that happens to emit an exact ±120 on the 1:1 path instead
+                // of momentum.
+                let extra = unsafe { GetMessageExtraInfo() }.0 as usize;
+                let from_touch = (extra & 0xFF51_5700) == 0xFF51_5700;
+                // Non-injected fractional deltas still take the 1:1 path as a
+                // fallback for touchpads that never carry the signature.
+                let smooth = from_touch || !Self::delta_is_notch(delta);
                 // Over the sidebar the wheel scrolls the category list, not the
                 // page behind it. The lparam of a wheel message is in screen
                 // coordinates, hence the conversion.
@@ -4284,12 +4310,17 @@ impl AppState {
                     self.invalidate();
                 }
             }
-            (WM_APP_ICON, Payload::Icon { key, bytes }) => {
-                self.pending_icons.remove(&key);
-                if !bytes.is_empty()
-                    && let Some(bmp) = self.gfx.decode_icon(&bytes)
-                {
-                    self.gfx.put_icon(key, bmp);
+            (WM_APP_ICON, Payload::IconBatch(items)) => {
+                // One invalidate per batch: painting after every single logo
+                // of 850 churned the whole redraw for no visible difference.
+                let mut any = false;
+                for (key, px) in items {
+                    self.pending_icons.remove(&key);
+                    if let Some(px) = px {
+                        any |= self.gfx.upload_icon(key, &px);
+                    }
+                }
+                if any {
                     self.invalidate();
                 }
             }
@@ -5189,8 +5220,10 @@ mod tests {
 
     #[test]
     fn fast_spin_cap_coasts_far_but_settles() {
-        // The velocity cap bounds a wild flick: ~713 DIP of coasting that
-        // settles in about half a second instead of drifting forever.
+        // The velocity cap bounds a wild flick: ~363 DIP of coasting that
+        // settles in ~0.43 s. The cap is deliberately tight — at 7000 the
+        // page flew at ~83 rows/s and coasted far past the hand, which read
+        // as fast scrolling not following the wheel.
         let mut pos = 0.0;
         let mut vel = WHEEL_VEL_MAX;
         let dt = 1.0 / 60.0;
@@ -5200,13 +5233,13 @@ mod tests {
             steps += 1;
         }
         assert!(
-            (pos - 713.0).abs() < 8.0,
-            "cap coast {} DIP, expected ~713",
+            (pos - 363.0).abs() < 8.0,
+            "cap coast {} DIP, expected ~363",
             pos
         );
         assert!(
             (steps as f32 * dt) < 0.6,
-            "cap coast must settle in ~0.5 s, took {}",
+            "cap coast must settle in ~0.45 s, took {}",
             steps as f32 * dt
         );
     }

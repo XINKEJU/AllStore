@@ -218,22 +218,30 @@ pub(crate) const NAV_GLYPH_CATEGORY: char = '\u{E71D}';
 /// Sidebar scroll step per wheel notch, in DIPs.
 const NAV_WHEEL_STEP: f32 = 54.0;
 
-/// Wheel scrolling, in DIPs. Each notch adds one notch of travel to a target
-/// the page then chases with a short exponential (`WHEEL_FOLLOW_RATE`): the
-/// page speed is the rolling rate times the travel — fast rolling is fast on
-/// the very first notch, slow rolling stays slow — and when the wheel stops,
-/// the page covers the small remaining gap and lands exactly on target. This
-/// is the standard browser model; every alternative tried so far (1:1
-/// snapping, fixed per-notch ease-out, impulse accumulation, velocity
-/// tracking) was rejected in practice for ramp-up lag, deadness or coast
-/// overshoot.
+/// Wheel travel per notch, in DIPs (about 1.5 rows). A notch covers a fixed
+/// slice of the page and the list lands exactly on the accumulated total, so
+/// rolling three notches moves three notches — nothing more, nothing less.
 const WHEEL_NOTCH_TRAVEL: f32 = 123.0;
-/// How fast the page chases the wheel target, per second. 20 ≈ 63 % of the
-/// remaining gap in 50 ms and ~95 % in 150 ms: quick enough to track the
-/// hand, smooth enough that consecutive notches merge into one continuous
-/// motion. The steady lag behind the target is speed/rate — about one row at
-/// a 15-notch spin — so the page never feels like it is fighting the wheel.
-const WHEEL_FOLLOW_RATE: f32 = 20.0;
+/// Scroll animation timing, ported from Chromium's
+/// `cc::ScrollOffsetAnimationCurve` (cc/animation/scroll_offset_animation_curve.cc),
+/// the curve Chrome and Edge scroll every page with:
+///
+/// * duration = `min(sqrt(|Δ|), 180) / 60` seconds (`DELTA_BASED`). One
+///   notch → 185 ms, four notches → 365 ms: a longer throw is covered in
+///   disproportionately little time, which is exactly what lets a fast spin
+///   keep up with the hand instead of the page falling further behind with
+///   every notch.
+/// * easing is cubic-bezier(0.42, y1, 0.58, 1), where `y1` comes from the
+///   velocity at the moment the animation is retargeted, so consecutive
+///   notches carry their speed across instead of restarting from rest (the
+///   stutter of per-notch easing), while a notch from rest still eases in
+///   and out.
+const SCROLL_MAX_DURATION_UNITS: f32 = 180.0;
+const SCROLL_DURATION_DIVISOR: f32 = 60.0;
+const SCROLL_CP_X1: f32 = 0.42;
+const SCROLL_CP_X2: f32 = 0.58;
+/// Chromium clamps the inherited slope to ±1000 before shaping the easing.
+const SCROLL_MAX_SLOPE: f32 = 1000.0;
 
 /// The header logo is the real app icon, compiled into the binary (16 KB) so
 /// the window never depends on a file next to the exe.
@@ -392,11 +400,11 @@ pub struct NavItem {
 }
 
 /// A fixed-duration ease-out for the **sidebar's** wheel notches. The main
-/// list chases an accumulated target with a short exponential instead; the
-/// sidebar is a short row picker where a crisp per-notch glide reads better.
-/// Exponential following was tried there first and rejected: it always
-/// trails the accumulated target, so a fast spin left the list behind and
-/// kept creeping for ~250 ms after the wheel stopped — a laggy feel.
+/// list scrolls on Chromium's curve ([`ScrollCurve`]) instead; the sidebar is
+/// a short row picker where a crisp per-notch glide reads better than a
+/// distance-based animation. Exponential following was tried there first and
+/// rejected: it always trails the target, so a fast spin left the list behind
+/// and kept creeping for ~250 ms after the wheel stopped — a laggy feel.
 struct Glide {
     start: f32,
     dist: f32,
@@ -415,6 +423,156 @@ impl Glide {
             t0: Instant::now(),
             dur,
         }
+    }
+}
+
+/// One scroll animation — a faithful port of Chromium's
+/// `cc::ScrollOffsetAnimationCurve`. `from`/`to` are content offsets in DIPs,
+/// `t0`+`dur` time the segment, and the four numbers are its cubic-bezier
+/// timing function: `y1` carries the velocity the segment inherited when it
+/// was retargeted, which is what makes back-to-back notches read as one
+/// continuous motion rather than a train of little jumps.
+#[derive(Clone, Copy)]
+struct ScrollCurve {
+    from: f32,
+    to: f32,
+    t0: Instant,
+    dur: f32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+}
+
+impl ScrollCurve {
+    /// Chromium's `SegmentDuration` for the `DELTA_BASED` behaviour. The sqrt
+    /// means a long throw is fast per-pixel and a single notch is a short,
+    /// calm 185 ms — the reason fast spins do not fall behind.
+    fn duration_for(delta: f32) -> f32 {
+        delta.abs().sqrt().min(SCROLL_MAX_DURATION_UNITS) / SCROLL_DURATION_DIVISOR
+    }
+
+    /// A fresh segment. `slope` is the normalised initial velocity: 0 for a
+    /// notch from rest (Chromium's plain ease-in-out control points), > 0
+    /// when inheriting speed from the previous segment, which places `y1`
+    /// off the axis so the curve starts at that speed.
+    fn new(from: f32, to: f32, now: Instant, slope: f32) -> Self {
+        Self {
+            from,
+            to,
+            t0: now,
+            dur: Self::duration_for(to - from),
+            x1: SCROLL_CP_X1,
+            // Chromium's `EaseOutWithInitialVelocity`: y1 = velocity * x1,
+            // with velocity clamped to a sane range.
+            y1: slope.clamp(-SCROLL_MAX_SLOPE, SCROLL_MAX_SLOPE) * SCROLL_CP_X1,
+            x2: SCROLL_CP_X2,
+            y2: 1.0,
+        }
+    }
+
+    /// The bezier's x at curve parameter `t`.
+    fn x_at(&self, t: f32) -> f32 {
+        let u = 1.0 - t;
+        3.0 * u * u * t * self.x1 + 3.0 * u * t * t * self.x2 + t * t * t
+    }
+
+    /// The bezier's y at curve parameter `t` — the eased progress.
+    fn y_at(&self, t: f32) -> f32 {
+        let u = 1.0 - t;
+        3.0 * u * u * t * self.y1 + 3.0 * u * t * t * self.y2 + t * t * t
+    }
+
+    fn dx_dt(&self, t: f32) -> f32 {
+        let u = 1.0 - t;
+        3.0 * u * u * self.x1 + 6.0 * u * t * (self.x2 - self.x1) + 3.0 * t * t * (1.0 - self.x2)
+    }
+
+    fn dy_dt(&self, t: f32) -> f32 {
+        let u = 1.0 - t;
+        3.0 * u * u * self.y1 + 6.0 * u * t * (self.y2 - self.y1) + 3.0 * t * t * (1.0 - self.y2)
+    }
+
+    /// Curve parameter for a given x: Newton-Raphson, then bisection if the
+    /// derivative collapses (a nearly flat start on a steep segment). Same
+    /// two-stage solve Blink's `UnitBezier` uses.
+    fn t_for_x(&self, x: f32) -> f32 {
+        let mut t = x;
+        for _ in 0..8 {
+            let err = self.x_at(t) - x;
+            if err.abs() < 1e-5 {
+                return t;
+            }
+            let d = self.dx_dt(t);
+            if d.abs() < 1e-6 {
+                break;
+            }
+            t -= err / d;
+        }
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        let mut t = x.clamp(0.0, 1.0);
+        for _ in 0..32 {
+            let err = self.x_at(t);
+            if (err - x).abs() < 1e-5 {
+                break;
+            }
+            if err < x {
+                lo = t;
+            } else {
+                hi = t;
+            }
+            t = 0.5 * (lo + hi);
+        }
+        t
+    }
+
+    /// Elapsed fraction 0..1 (chromium clamps; past the end the value is
+    /// exactly `to`).
+    fn progress(&self, now: Instant) -> f32 {
+        if self.dur <= 0.0 {
+            return 1.0;
+        }
+        (now.duration_since(self.t0).as_secs_f32() / self.dur).clamp(0.0, 1.0)
+    }
+
+    /// Content offset at `now`.
+    fn value(&self, now: Instant) -> f32 {
+        let x = self.progress(now);
+        if x >= 1.0 {
+            return self.to;
+        }
+        self.from + (self.to - self.from) * self.y_at(self.t_for_x(x))
+    }
+
+    /// DIP/s at `now` — Chromium's `CalculateVelocity`: the easing's slope
+    /// converted back to pixels per second.
+    fn velocity(&self, now: Instant) -> f32 {
+        let x = self.progress(now);
+        if x >= 1.0 || self.dur <= 0.0 {
+            return 0.0;
+        }
+        let t = self.t_for_x(x);
+        let dx = self.dx_dt(t);
+        if dx.abs() < 1e-6 {
+            return 0.0;
+        }
+        (self.dy_dt(t) / dx) * (self.to - self.from) / self.dur
+    }
+
+    /// Chromium's `UpdateTarget`: keep the position and velocity we have and
+    /// re-time the segment toward `to`. This is what turns a burst of notches
+    /// into one smooth acceleration instead of a stutter per notch.
+    fn retarget(&mut self, to: f32, now: Instant) {
+        let from = self.value(now);
+        let delta = to - from;
+        if delta.abs() < 0.01 {
+            *self = Self::new(to, to, now, 0.0);
+            return;
+        }
+        let vel = self.velocity(now);
+        // Re-normalise the velocity for the new segment: slope = v * dur / Δ.
+        let slope = vel * Self::duration_for(delta) / delta;
+        *self = Self::new(from, to, now, slope);
     }
 }
 
@@ -514,11 +672,14 @@ pub struct AppState {
     /// to find the row you were reading.
     saved_scroll: [i32; 6],
     /// Fractional position and wheel target. Touchpad deltas write
-    /// `scroll_frac` directly; wheel notches add travel to `scroll_target`
-    /// and the exponential follow integrates it frame by frame. Direct
-    /// resets go through `set_scroll`.
+    /// `scroll_frac` directly; wheel notches retarget `scroll_curve`, which
+    /// fills `scroll_frac` each frame and lands exactly on `scroll_target`.
+    /// Direct resets go through `set_scroll`.
     scroll_frac: f32,
     scroll_target: f32,
+    /// The running scroll animation (Chromium's curve), absent when the list
+    /// is at rest or the hand is driving it 1:1 from the touchpad.
+    scroll_curve: Option<ScrollCurve>,
     /// (hit kind, index) of the control under the pointer.
     pub hover: Option<(u8, usize)>,
     /// Opacity of that hover tint, eased toward 1 while the pointer stays.
@@ -562,6 +723,10 @@ pub struct AppState {
     /// gets the real frame rate and paint cost, so "it feels slow" can be
     /// checked against numbers instead of guessed at.
     frame_probe: bool,
+    /// Opt-in per-frame scroll trace (`ALLSTORE_SCROLL_TRACE=1`): logs the
+    /// curve's position every frame, so a "feels wrong" report can be checked
+    /// against the actual trajectory.
+    scroll_trace: bool,
     frame_window: Instant,
     frame_count: u32,
     frame_total: f32,
@@ -752,6 +917,7 @@ impl AppState {
             saved_scroll: [0; 6],
             scroll_frac: 0.0,
             scroll_target: 0.0,
+            scroll_curve: None,
             hover: None,
             hover_anim: Motion::new(0.0),
             hover_since: Instant::now(),
@@ -773,6 +939,11 @@ impl AppState {
             last_tick: Instant::now(),
             anim_running: false,
             frame_probe: std::env::var_os("ALLSTORE_FRAME_LOG").is_some(),
+            // Opt-in per-frame scroll trace (`ALLSTORE_SCROLL_TRACE=1`), the
+            // same idea one level down: the wheel feel can be read off real
+            // numbers instead of argued about. Checked once here — testing
+            // the environment on every frame would take the env lock.
+            scroll_trace: std::env::var_os("ALLSTORE_SCROLL_TRACE").is_some(),
             frame_window: Instant::now(),
             frame_count: 0,
             frame_total: 0.0,
@@ -1485,22 +1656,37 @@ impl AppState {
         live |= self.page_anim.step(dt);
         live |= self.entry_anim.step(dt);
         live |= self.status_anim.step(dt);
-        // The page chases the wheel/paging target with a short exponential:
-        // wheel notches stack travel onto the target, so page speed equals
-        // the rolling rate times the notch travel, and stopping the wheel
-        // only leaves the small lag to cover before landing on target.
+        // The scroll curve owns `scroll_frac` while a wheel notch, a paged
+        // jump or a track click is animating. It is Chromium's curve, so the
+        // page eases in and out and lands exactly on the target; consecutive
+        // notches retarget it and carry their velocity across, which is what
+        // makes a spin read as one motion (see `ScrollCurve::retarget`).
+        //
         // The paint uses `scroll_frac` directly, so motion is sub-pixel:
         // rounding to whole DIPs made every frame jump 2 device pixels at
         // 200 % scaling and read as stutter.
-        let d = self.scroll_target - self.scroll_frac;
-        if d.abs() > 0.25 {
-            self.scroll_frac =
-                Self::chase(self.scroll_frac, self.scroll_target, dt, WHEEL_FOLLOW_RATE);
+        if let Some(c) = self.scroll_curve.take() {
+            let now = Instant::now();
+            let max = self.max_scroll() as f32;
+            let done = c.progress(now) >= 1.0;
+            self.scroll_target = c.to.clamp(0.0, max);
+            if done {
+                // Rest exactly where the wheel pointed, not a fraction short.
+                self.scroll_frac = self.scroll_target;
+            } else {
+                self.scroll_frac = c.value(now).clamp(0.0, max);
+                self.scroll_curve = Some(c);
+            }
             self.scroll = self.scroll_frac.round() as i32;
+            if self.scroll_trace {
+                net::log(&format!(
+                    "SCROLL t={:.0} pos={:.1} target={:.1}",
+                    c.t0.elapsed().as_secs_f32() * 1000.0,
+                    self.scroll_frac,
+                    self.scroll_target
+                ));
+            }
             live = true;
-        } else if self.scroll_frac != self.scroll_target {
-            self.scroll_frac = self.scroll_target;
-            self.scroll = self.scroll_target.round() as i32;
         }
         // The sidebar glides the same way instead of teleporting by a whole
         // row per wheel notch.
@@ -1558,9 +1744,19 @@ impl AppState {
     /// change goes through here so an old wheel delta cannot drag the new
     /// page somewhere the user never scrolled to.
     fn set_scroll(&mut self, v: i32) {
+        if self.scroll_trace {
+            let max = self.max_scroll();
+            net::log(&format!(
+                "SETSCROLL {} from={:.1} max={}",
+                v, self.scroll_frac, max
+            ));
+        }
         self.scroll = v;
         self.scroll_frac = v as f32;
         self.scroll_target = v as f32;
+        // The hand (a scrollbar drag) or a page change owns the offset now; a
+        // curve left running would drag it back toward an older target.
+        self.scroll_curve = None;
         self.nav_glide = None;
     }
 
@@ -1616,11 +1812,36 @@ impl AppState {
         self.scroll_frac
     }
 
-    /// Queue a jump that is large enough to deserve a glide (keyboard paging,
-    /// Home/End). Small wheel deltas go through `scroll_by` instead.
+    /// Queue a jump (keyboard paging, Home/End) through the same curve. Its
+    /// sqrt duration keeps even a full-page leap under half a second, where a
+    /// distance-proportional duration would feel like waiting.
     fn scroll_to(&mut self, target: i32) {
-        let max = self.max_scroll();
-        self.scroll_target = (target as f32).clamp(0.0, max as f32);
+        let max = self.max_scroll() as f32;
+        self.animate_scroll_to((target as f32).clamp(0.0, max));
+    }
+
+    /// Start or retarget the scroll animation toward `target`, keeping the
+    /// velocity the list already has — Chromium's `UpdateTarget`. Carrying
+    /// the velocity across is the whole trick: a burst of notches accelerates
+    /// smoothly instead of stopping and restarting at every one of them.
+    fn animate_scroll_to(&mut self, target: f32) {
+        let max = self.max_scroll() as f32;
+        let target = target.clamp(0.0, max);
+        let now = Instant::now();
+        match self.scroll_curve.as_mut() {
+            Some(c) => c.retarget(target, now),
+            None => {
+                let from = self.scroll_frac.clamp(0.0, max);
+                self.scroll_curve = Some(ScrollCurve::new(from, target, now, 0.0));
+            }
+        }
+        self.scroll_target = target;
+        if self.scroll_trace {
+            net::log(&format!(
+                "ANIM from={:.1} to={:.1} max={:.1}",
+                self.scroll_frac, target, max
+            ));
+        }
         self.start_anim();
     }
 
@@ -1635,44 +1856,32 @@ impl AppState {
     /// different units:
     ///
     /// * A precision touchpad (and free-spin wheels) streams many small
-    ///   deltas. Those must follow 1:1 — any easing shows up as the list
-    ///   trailing the finger. Sub-DIP deltas are kept, not rounded, so the
-    ///   small per-message movements accumulate instead of collapsing to
-    ///   zero and then jumping a whole notch at once. The hand has taken
-    ///   over, so pending momentum is cancelled.
-    /// * A classic mouse notch arrives as ±WHEEL_DELTA (120). Snapping one
-    ///   notch per frame read as a jump, a fixed per-notch ease-out capped
-    ///   the speed at one glide per notch (dead under fast spins), impulse
-    ///   accumulation ramped up for several notches before catching up with
-    ///   the hand, and velocity tracking pulsed at the notch frequency. The
-    ///   notch instead stacks travel onto a target the page chases with a
-    ///   short exponential (`WHEEL_FOLLOW_RATE`) — page speed is rolling
-    ///   rate × travel, with no ramp-up, no pulse and a tiny landing gap.
+    ///   deltas. Those follow 1:1 — any easing shows up as the list trailing
+    ///   the finger. Sub-DIP deltas are kept, not rounded, so the small
+    ///   per-message movements accumulate instead of collapsing to zero and
+    ///   then jumping a whole notch at once. The hand has taken over, so a
+    ///   running animation is dropped rather than fighting the finger.
+    /// * A classic mouse notch arrives as ±WHEEL_DELTA (120). It adds its
+    ///   travel to the target and retargets the Chromium curve — exactly what
+    ///   Chrome and Edge do. Page speed grows with the rolling rate, every
+    ///   notch carries its velocity into the next, and the list lands on the
+    ///   accumulated total instead of coasting past what the hand asked for.
     fn scroll_by(&mut self, delta: f32, smooth: bool) {
         let max = self.max_scroll() as f32;
         if smooth {
             // Touchpad deltas are throttled to a third of their raw amount:
             // the fraction is kept so sub-DIP movements still accumulate.
+            self.scroll_curve = None;
             let v = (self.scroll_frac + delta / 3.0).clamp(0.0, max);
             self.scroll_frac = v;
             self.scroll_target = v;
             self.scroll = v.round() as i32;
         } else {
-            // Each notch adds its travel to the target; free-spin wheels
-            // packing several notches into one message (±240, ±480…) simply
-            // add several travels at once. The follow in `step_frame` turns
-            // the accumulated gap into speed proportional to the rolling
-            // rate, so nothing here needs to measure time.
-            self.scroll_target =
-                (self.scroll_target + (delta / 120.0) * WHEEL_NOTCH_TRAVEL).clamp(0.0, max);
-            self.start_anim();
+            // Free-spin wheels pack several notches into one message (±240,
+            // ±480…); each carries its own slice of travel.
+            let target = self.scroll_target + (delta / 120.0) * WHEEL_NOTCH_TRAVEL;
+            self.animate_scroll_to(target);
         }
-    }
-
-    /// One frame of the exponential chase toward the target. Split out pure
-    /// for tests: this is the whole feel of wheel scrolling now.
-    fn chase(pos: f32, target: f32, dt: f32, rate: f32) -> f32 {
-        pos + (target - pos) * (1.0 - (-rate * dt).exp())
     }
 
     /// Retarget the selection pill; called whenever the active row changes.
@@ -3633,12 +3842,10 @@ impl AppState {
             } else {
                 let per_px = self.scroll_max as f32 / (track.bottom - track.top).max(1.0);
                 let page = (thumb.bottom - thumb.top) * 0.8 * per_px;
-                // A track click pages, and glides there like the wheel does —
-                // the page-sized leap should not teleport. Same chase model:
-                // add the travel to the target and let the follow animate it.
+                // A track click pages, and glides there on the same curve —
+                // the page-sized leap should not teleport.
                 let dist = if y < thumb.top { -page } else { page };
-                self.scroll_target = (self.scroll_target + dist).clamp(0.0, self.scroll_max as f32);
-                self.start_anim();
+                self.animate_scroll_to(self.scroll_target + dist);
                 self.invalidate();
             }
             unsafe {
@@ -5154,57 +5361,127 @@ mod tests {
     }
 
     #[test]
-    fn one_notch_glides_a_browser_notch_of_travel() {
-        // One notch = WHEEL_NOTCH_TRAVEL added to the target; the exponential
-        // chase must cover most of it quickly and land exactly on target.
-        let dt = 1.0 / 60.0;
-        let mut pos = 0.0;
-        for _ in 0..9 {
-            pos = AppState::chase(pos, WHEEL_NOTCH_TRAVEL, dt, WHEEL_FOLLOW_RATE);
-        }
+    fn one_notch_uses_chromiums_duration_and_lands_exactly() {
+        // Chromium's DELTA_BASED duration for one 123 DIP notch is
+        // sqrt(123)/60 = 185 ms: short enough to read as instant, long enough
+        // to see the easing.
+        let c = ScrollCurve::new(0.0, WHEEL_NOTCH_TRAVEL, Instant::now(), 0.0);
         assert!(
-            pos > WHEEL_NOTCH_TRAVEL * 0.9,
-            "150 ms must cover 90 % of a notch, got {}",
-            pos
+            (c.dur - 0.185).abs() < 0.002,
+            "one notch must take ~185 ms, took {}",
+            c.dur
         );
-        // The follow keeps running until within 0.25 DIP, then snaps: a
-        // single notch must fully land in well under half a second.
-        let mut frames = 9;
-        while (WHEEL_NOTCH_TRAVEL - pos).abs() > 0.25 && frames < 60 {
-            pos = AppState::chase(pos, WHEEL_NOTCH_TRAVEL, dt, WHEEL_FOLLOW_RATE);
-            frames += 1;
-        }
+        let at = |f: f32| c.value(c.t0 + std::time::Duration::from_secs_f32(c.dur * f));
+        // Ease-in-out: it creeps off the mark (10 % of the time buys 2 % of
+        // the travel), covers the middle quickly, then settles softly.
+        assert!(at(0.108) < WHEEL_NOTCH_TRAVEL * 0.05, "{}", at(0.108));
         assert!(
-            (WHEEL_NOTCH_TRAVEL - pos).abs() <= 0.25 && frames < 30,
-            "must land crisply: {} DIP left after {} frames",
-            WHEEL_NOTCH_TRAVEL - pos,
-            frames
+            (at(0.5) - WHEEL_NOTCH_TRAVEL * 0.5).abs() < 8.0,
+            "{}",
+            at(0.5)
+        );
+        assert!(at(0.75) > WHEEL_NOTCH_TRAVEL * 0.8);
+        // The landing is exact: the wheel points, the list arrives.
+        assert_eq!(at(1.0), WHEEL_NOTCH_TRAVEL);
+        assert_eq!(
+            c.value(c.t0 + std::time::Duration::from_millis(400)),
+            WHEEL_NOTCH_TRAVEL
         );
     }
 
     #[test]
-    fn fast_rolling_scales_the_page_speed_without_ramp_up() {
-        // Stacking notches onto the target must make the page speed follow
-        // the rolling rate immediately: after a second of ~12 notches/s the
-        // page moves at ~12 × travel per second with a lag of speed/rate
-        // (~1.3 rows), never slower — the ramp-up that read as stickiness.
-        let dt = 1.0 / 60.0;
-        let rate = 12.0; // notches per second
-        let (mut pos, mut target) = (0.0, 0.0);
-        let mut speed_end = 0.0;
-        for frame in 0..60 {
-            target += WHEEL_NOTCH_TRAVEL * rate * dt;
-            pos = AppState::chase(pos, target, dt, WHEEL_FOLLOW_RATE);
-            speed_end = pos;
-            let _ = frame;
-        }
-        // The lag behind the target converges to speed/rate ≈ 74 DIP.
-        let lag = target - pos;
+    fn longer_throws_take_disproportionately_little_time() {
+        // The sqrt duration is why a fast spin keeps up: four notches need
+        // barely twice the time of one, not four times, so the page does not
+        // fall further behind with every notch.
+        let one = ScrollCurve::duration_for(WHEEL_NOTCH_TRAVEL);
+        let four = ScrollCurve::duration_for(WHEEL_NOTCH_TRAVEL * 4.0);
         assert!(
-            lag > 40.0 && lag < 110.0,
-            "steady lag {} DIP, expected ~74",
-            lag
+            four < one * 2.05,
+            "four notches {} s vs one {} s",
+            four,
+            one
         );
-        assert!(speed_end > 1000.0, "page must have kept up: {}", speed_end);
+        assert!(four > one, "more travel still needs more time");
+        // Chromium's ceiling: a huge jump saturates at 3 s.
+        assert!((ScrollCurve::duration_for(1_000_000.0) - 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn retargeting_carries_the_velocity_across_notches() {
+        // This is what removes the stutter: a second notch arriving mid-flight
+        // re-times the curve instead of restarting it from rest, so the speed
+        // at the hand-over is unchanged. Measured: 906 DIP/s before and after.
+        let c0 = ScrollCurve::new(0.0, WHEEL_NOTCH_TRAVEL, Instant::now(), 0.0);
+        let hand_over = c0.t0 + std::time::Duration::from_millis(60);
+        let mut c = c0;
+        let before = c.velocity(hand_over);
+        assert!(before > 500.0, "mid-flight speed {} DIP/s", before);
+        c.retarget(WHEEL_NOTCH_TRAVEL * 2.0, hand_over);
+        let after = c.velocity(hand_over);
+        assert!(
+            (after - before).abs() < before * 0.02,
+            "velocity jumped from {} to {}",
+            before,
+            after
+        );
+        // The retimed segment still ends exactly on the new target.
+        let end = c.t0 + std::time::Duration::from_secs_f32(c.dur * 1.5);
+        assert_eq!(c.value(end), WHEEL_NOTCH_TRAVEL * 2.0);
+    }
+
+    #[test]
+    fn a_spin_keeps_up_with_the_hand_and_lands_on_target() {
+        // Twelve notches at ~12/s, then the wheel stops. Calibrated against
+        // the reference implementation: while spinning the page moves at
+        // ~1500 DIP/s (the hand rolls 1538), it never goes backwards, it lands
+        // exactly on 12 × 123 DIP — no coasting past what the hand asked — and
+        // it settles in under a third of a second.
+        let t0 = Instant::now();
+        let at = |secs: f32| t0 + std::time::Duration::from_secs_f32(secs);
+        let (mut pos, mut target, mut prev) = (0.0f32, 0.0f32, 0.0f32);
+        let mut curve: Option<ScrollCurve> = None;
+        let mut speed_at_end = 0.0;
+        for frame in 0..200 {
+            let t = frame as f32 * 0.016;
+            if frame % 5 == 0 && frame < 60 {
+                target += WHEEL_NOTCH_TRAVEL;
+                match curve.as_mut() {
+                    Some(c) => c.retarget(target, at(t)),
+                    None => curve = Some(ScrollCurve::new(pos, target, at(t), 0.0)),
+                }
+                if frame == 55 {
+                    speed_at_end = curve.unwrap().velocity(at(t + 0.016));
+                }
+            }
+            let c = curve.unwrap();
+            pos = c.value(at(t));
+            assert!(pos >= prev - 0.01, "went backwards at frame {}", frame);
+            prev = pos;
+        }
+        assert_eq!(target, WHEEL_NOTCH_TRAVEL * 12.0);
+        assert_eq!(pos, target, "must land on the total, not past it");
+        // Page speed matches the rolling rate (1538 DIP/s) within 10 %.
+        let rolling = WHEEL_NOTCH_TRAVEL / 0.080;
+        assert!(
+            (speed_at_end - rolling).abs() < rolling * 0.1,
+            "page {} DIP/s vs hand {} DIP/s",
+            speed_at_end,
+            rolling
+        );
+        // And stopping the wheel leaves only the tail of the running curve:
+        // the last notch fires at 0.88 s and the list is at rest well before
+        // 1.2 s (measured 0.29 s).
+        let c = curve.unwrap();
+        let mut rest = None;
+        for i in 0..60 {
+            let t = 0.88 + i as f32 * 0.01;
+            if c.value(at(t)) == target {
+                rest = Some(t);
+                break;
+            }
+        }
+        let rest = rest.expect("the curve must finish");
+        assert!(rest - 0.88 < 0.30, "settled after {} s", rest - 0.88);
     }
 }

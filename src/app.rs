@@ -4,7 +4,6 @@
 //! rendering and the click targets can never drift apart.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,7 +27,7 @@ use crate::catcache;
 use crate::downloads::{self, DlState, DlTask};
 use crate::gfx::{self, Color, Gfx, Palette};
 use crate::iconcache;
-use crate::installed::{Installed, InstalledApp, Inventory};
+use crate::installed::{Installed, InstalledApp, Inventory, Launch};
 use crate::library;
 use crate::model::{App, ClassGroup, Detail, html_to_text};
 use crate::net;
@@ -77,6 +76,10 @@ const CHECK_RETRY_AFTER: Duration = Duration::from_secs(600);
 /// Connectivity is sampled on a slow clock: `InternetGetConnectedState` reads
 /// the network-list cache, but there is no reason to ask thirty times a second.
 const NET_PROBE_EVERY: Duration = Duration::from_secs(3);
+/// How often the package repository is re-read after the Store product page
+/// was opened for an MSIX row. The Store installs in its own time; four
+/// seconds is frequent enough to feel live and cheap enough to ignore.
+const STORE_WATCH_EVERY: Duration = Duration::from_secs(4);
 
 /// A single eased scalar. Values chase their target exponentially, which is
 /// what makes hover, the navigation pill and the page slide feel continuous
@@ -1068,6 +1071,10 @@ pub struct AppState {
     /// stale-catalog watchdog from retrying into a dead link.
     pub(crate) online: bool,
     pub(crate) last_net_probe: Instant,
+    /// `(name, deadline, next poll)` for an MSIX row the user just handed to
+    /// the Store: the package repository is re-read until the app shows up, so
+    /// the card turns into 打开 without a refresh.
+    pub(crate) store_watch: Option<(String, Instant, Instant)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,6 +1265,7 @@ impl AppState {
             checking_update: false,
             online: crate::net::online(),
             last_net_probe: Instant::now(),
+            store_watch: None,
         };
         downloads::set_max_concurrent(state.settings.concurrency());
         // Restore where the user left the list: source chip, active tab and
@@ -3078,8 +3086,8 @@ impl AppState {
             if let Some(info) = self.inventory.status(&app.name, version.as_deref())
                 && !info.outdated
             {
-                if let Some(path) = info.launch {
-                    self.launch_installed(&app.name, &path);
+                if let Some(target) = info.launch {
+                    self.launch_installed(&app.name, &target);
                 } else {
                     let v = if info.version.is_empty() {
                         String::new()
@@ -3101,14 +3109,26 @@ impl AppState {
             .and_then(|d| d.download_url.clone())
             .filter(|u| u.starts_with("http"))
             .unwrap_or_else(|| app.download_url());
-        // MSIX rows have no installer we are allowed to run: the Store client
-        // installs the signed package itself, so hand it the product page
-        // instead of queueing a download that could never finish.
+        // A packaged (MSIX) row cannot be installed by a third-party process:
+        // the Store publishes no package URL to anyone but its own client, and
+        // the catalogue only carries the product id. Be honest about the hop,
+        // and watch the package repository afterwards so the card turns into
+        // 打开 by itself instead of staying on 获取.
         if let Some(pid) = url.strip_prefix("store:") {
-            self.status = match crate::store::open_page(pid) {
-                Ok(()) => format!("已在微软商店中打开「{}」，请在那里完成安装", app.name),
-                Err(e) => format!("无法打开微软商店：{}", e),
-            };
+            match crate::store::open_page(pid) {
+                Ok(()) => {
+                    self.status = format!(
+                        "「{}」由微软商店安装  ·  装好后这里会自动变成「打开」",
+                        app.name
+                    );
+                    self.store_watch = Some((
+                        app.name.clone(),
+                        Instant::now() + Duration::from_secs(600),
+                        Instant::now() + STORE_WATCH_EVERY,
+                    ));
+                }
+                Err(e) => self.status = format!("无法打开微软商店：{}", e),
+            }
             self.invalidate();
             return;
         }
@@ -3123,17 +3143,28 @@ impl AppState {
         self.start_task(id);
     }
 
-    /// Only a verified `.exe` from the uninstall key reaches this function;
-    /// the path is passed directly to CreateProcess, never through a shell.
-    fn launch_installed(&mut self, name: &str, path: &Path) {
-        let mut cmd = std::process::Command::new(path);
-        if let Some(dir) = path.parent() {
-            cmd.current_dir(dir);
+    /// Only a verified `.exe` from the uninstall key, or an MSIX package root,
+    /// reaches this function. A path goes straight to CreateProcess, never
+    /// through a shell; a package root is activated by the shell's own manager.
+    fn launch_installed(&mut self, name: &str, target: &Launch) {
+        match target {
+            Launch::Store(folder) => {
+                self.status = match crate::appx::launch(folder) {
+                    Ok(()) => format!("已启动 {}", name),
+                    Err(e) => format!("无法启动 {}：{}  ·  可在开始菜单里打开", name, e),
+                };
+            }
+            Launch::Exe(path) => {
+                let mut cmd = std::process::Command::new(path);
+                if let Some(dir) = path.parent() {
+                    cmd.current_dir(dir);
+                }
+                self.status = match cmd.spawn() {
+                    Ok(_) => format!("已启动 {}", name),
+                    Err(e) => format!("无法启动 {}：{}  ·  可在详情页重新下载安装包", name, e),
+                };
+            }
         }
-        self.status = match cmd.spawn() {
-            Ok(_) => format!("已启动 {}", name),
-            Err(e) => format!("无法启动 {}：{}  ·  可在详情页重新下载安装包", name, e),
-        };
     }
 
     /// True when the card at `i` is a portable package (Scoop `bin` row): its
@@ -3146,6 +3177,12 @@ impl AppState {
     /// The same question for the row the detail page is showing.
     fn detail_portable(&self) -> bool {
         self.apps.get(self.detail_index).is_some_and(|a| a.portable)
+    }
+
+    fn detail_in_store(&self) -> bool {
+        self.apps
+            .get(self.detail_index)
+            .is_some_and(|a| a.is_store_row())
     }
 
     fn cols(&self) -> usize {
@@ -4361,7 +4398,13 @@ impl AppState {
                 } else {
                     format!(" {}", info.version)
                 };
-                let text = if info.outdated {
+                let in_store = matches!(info.launch, Some(Launch::Store(_)));
+                let text = if in_store {
+                    // The Store never told us the build it would install, so
+                    // "已是最新" would be a guess. Keep it short: the status
+                    // line clips to the card's third row.
+                    format!("已安装{}  ·  商店版", version)
+                } else if info.outdated {
                     format!("已安装{}  ·  有新版本", version)
                 } else {
                     format!("已安装{}  ·  已是最新", version)
@@ -4376,8 +4419,11 @@ impl AppState {
             } else {
                 // A portable package is delivered as a file, not installed;
                 // saying "安全下载" here would promise a step that never comes.
+                // A packaged Store app is installed by the Store client itself.
                 let caption = if self.card_portable(i) {
                     "便携包  ·  保存到 Downloads"
+                } else if self.apps.get(i).is_some_and(|a| a.is_store_row()) {
+                    "微软商店  ·  由商店安装"
                 } else {
                     "官方目录  ·  安全下载"
                 };
@@ -4607,7 +4653,9 @@ impl AppState {
             } else {
                 format!(" {}", info.version)
             };
-            let text = if info.outdated {
+            let text = if matches!(info.launch, Some(Launch::Store(_))) {
+                format!("本机已安装{}  ·  微软商店应用，可直接打开", v)
+            } else if info.outdated {
                 format!("本机已安装{}  ·  有新版本，点击右侧下载新版", v)
             } else {
                 format!("本机已安装{}  ·  已是最新", v)
@@ -4618,6 +4666,14 @@ impl AppState {
                 11,
                 false,
                 if info.outdated { p.accent } else { p.sub },
+            );
+        } else if self.detail_in_store() {
+            self.gfx.text(
+                "由微软商店安装  ·  装好后这里会自动变成「打开」",
+                hint,
+                11,
+                false,
+                p.sub,
             );
         } else {
             self.gfx
@@ -4645,10 +4701,11 @@ impl AppState {
             self.hover == Some((HIT_DOWNLOAD, 0)),
             false,
         );
-        if local.is_some() {
+        if local.is_some() && !self.detail_in_store() {
             // Installed apps keep an explicit way to fetch the package again
             // (repair, offline installer, another machine) without pretending
-            // the app is not installed.
+            // the app is not installed. A Store app has no package we may
+            // fetch, so the button would be a lie.
             draw_button(
                 &mut self.gfx,
                 p,
@@ -4796,6 +4853,7 @@ impl AppState {
                     return Some((HIT_DOWNLOAD, 0));
                 }
                 if in_rect(x, y, Self::reinstall_rect(w))
+                    && !self.detail_in_store()
                     && self.apps.get(self.detail_index).is_some_and(|a| {
                         self.inventory
                             .status(&a.name, a.version.as_deref())
@@ -5661,6 +5719,19 @@ impl AppState {
             (WM_APP_LOCAL_SCAN, Payload::LocalScan(snap)) => {
                 LOCAL_SCAN_BUSY.store(false, Ordering::Release);
                 let changed = self.set_local_snapshot(snap);
+                // An MSIX row handed to the Store flips to 打开 the moment the
+                // package shows up in the repository — no refresh, no restart.
+                if let Some((name, _, _)) = self.store_watch.clone()
+                    && self
+                        .inventory
+                        .status(&name, None)
+                        .is_some_and(|i| matches!(i.launch, Some(Launch::Store(_))))
+                {
+                    self.store_watch = None;
+                    self.status = format!("「{}」已安装完成  ·  现在可以直接打开", name);
+                    crate::toast::notify("安装完成", &format!("{} 已通过微软商店安装", name));
+                    self.invalidate();
+                }
                 if changed && self.mode == Mode::Updates && !self.update_checking {
                     self.status = format!(
                         "本机版本已更新  ·  现有 {} 个可更新应用",
@@ -5683,6 +5754,10 @@ impl AppState {
         }
         let h = self.hwnd_usize();
         std::thread::spawn(move || {
+            // The package repository is refreshed first: `set_local_snapshot`
+            // pairs the fresh registry walk with `appx::cached()`, so a Store
+            // app installed a second ago is already visible there.
+            crate::appx::scan();
             let snap = crate::installed::scan();
             post(h, WM_APP_LOCAL_SCAN, Payload::LocalScan(snap));
         });
@@ -5751,6 +5826,19 @@ impl AppState {
         {
             self.followup_scans.pop_front();
             self.background_local_scan();
+        }
+        // The Store installs MSIX rows on its own clock. Once the user handed
+        // one over, re-read the package repository until it lands (the scan
+        // posts back and repaints the card) or the ten-minute window closes.
+        if let Some((_, deadline, next)) = self.store_watch.clone() {
+            if Instant::now() >= deadline {
+                self.store_watch = None;
+            } else if Instant::now() >= next {
+                if let Some((name, deadline, _)) = self.store_watch.clone() {
+                    self.store_watch = Some((name, deadline, Instant::now() + STORE_WATCH_EVERY));
+                }
+                self.background_local_scan();
+            }
         }
         if self.last_local_scan.elapsed() >= LOCAL_SCAN_EVERY {
             self.background_local_scan();

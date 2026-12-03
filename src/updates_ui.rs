@@ -682,6 +682,7 @@ impl AppState {
     /// The single registry walk also refreshes the store's "installed" badges.
     /// Returns true when the visible update list actually changed.
     pub(crate) fn refresh_updates_local(&mut self) -> bool {
+        crate::appx::scan();
         self.set_local_snapshot(installed::scan())
     }
 
@@ -721,7 +722,7 @@ impl AppState {
         let probe = self.frame_probe;
         let t0 = Instant::now();
         self.invalidate_detail_layout();
-        self.inventory = Inventory::new(snap);
+        self.inventory = Inventory::with_store(snap, crate::appx::cached());
         let build = t0.elapsed();
         self.last_local_scan = Instant::now();
         if self.update_catalog.is_empty() {
@@ -823,7 +824,7 @@ impl AppState {
                 let fresh = new_update_count(&previous, &r.items);
                 self.update_catalog = r.catalog;
                 self.updates = r.items;
-                self.inventory = Inventory::new(r.local);
+                self.inventory = Inventory::with_store(r.local, crate::appx::cached());
                 self.last_local_scan = Instant::now();
                 self.update_checked_at = update::now();
                 self.save_update_cache();

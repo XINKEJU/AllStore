@@ -385,8 +385,18 @@ pub struct InstalledApp {
     /// Empty when the uninstall key has no `DisplayVersion`.
     pub version: String,
     pub outdated: bool,
-    /// Verified path to a real `.exe`, never an arbitrary command line.
-    pub launch: Option<PathBuf>,
+    /// Verified path to a real `.exe`, never an arbitrary command line — or,
+    /// for a Store package, the root only the shell knows how to activate.
+    pub launch: Option<Launch>,
+}
+
+/// An installed app is started one of two ways. Win32 rows get a checked
+/// executable; MSIX rows have no path a third-party process may run, so the
+/// package root is handed to the shell's activation manager instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launch {
+    Exe(PathBuf),
+    Store(String),
 }
 
 /// A snapshot of the local inventory with normalized names, so matching a
@@ -402,13 +412,30 @@ pub struct Inventory {
     apps: Vec<Installed>,
     norm: Vec<String>,
     launch: Vec<OnceCell<Option<PathBuf>>>,
+    /// Store packages, kept apart on purpose: the registry row list is what
+    /// "我的软件" renders, and an MSIX app has no uninstall string for that page
+    /// to offer. They only answer "is this catalogue row already here".
+    store: Vec<crate::appx::Local>,
+    store_norm: Vec<String>,
 }
 
 impl Inventory {
+    #[cfg(test)]
     pub fn new(apps: Vec<Installed>) -> Self {
+        Self::with_store(apps, Vec::new())
+    }
+
+    pub fn with_store(apps: Vec<Installed>, store: Vec<crate::appx::Local>) -> Self {
         let norm = apps.iter().map(|a| normalize(&a.name)).collect();
         let launch = apps.iter().map(|_| OnceCell::new()).collect();
-        Self { apps, norm, launch }
+        let store_norm = store.iter().map(|p| normalize(&p.name)).collect();
+        Self {
+            apps,
+            norm,
+            launch,
+            store,
+            store_norm,
+        }
     }
 
     /// Launch path for row `idx`, resolved once on first use.
@@ -445,15 +472,38 @@ impl Inventory {
                 best = Some(idx);
             }
         }
-        let i = best?;
-        let version = self.apps[i].version.trim().to_string();
-        let outdated = shop_version
-            .is_some_and(|v| !v.trim().is_empty() && !version.is_empty() && is_newer(v, &version));
-        Some(InstalledApp {
-            version,
-            outdated,
-            launch: self.launch_at(i).clone(),
-        })
+        if let Some(i) = best {
+            let version = self.apps[i].version.trim().to_string();
+            let outdated = shop_version.is_some_and(|v| {
+                !v.trim().is_empty() && !version.is_empty() && is_newer(v, &version)
+            });
+            return Some(InstalledApp {
+                version,
+                outdated,
+                launch: self.launch_at(i).clone().map(Launch::Exe),
+            });
+        }
+        self.store_status(&a)
+    }
+
+    /// A packaged app cannot be compared by version — the Store has not told us
+    /// the build it would install (`version` is `None` on every MSIX row), so
+    /// this only answers "已安装" and how to start it.
+    ///
+    /// The name test is strict on purpose. `matches_normalized` accepts a
+    /// trailing word ("messenger" inside "multi messenger hub"), which is fine
+    /// when a wrong match only mislabels a version, but here it would claim a
+    /// package is installed and offer 打开 for something that is not there.
+    fn store_status(&self, needle: &str) -> Option<InstalledApp> {
+        self.store
+            .iter()
+            .zip(self.store_norm.iter())
+            .find(|(_, n)| *n == needle)
+            .map(|(p, _)| InstalledApp {
+                version: p.version.clone(),
+                outdated: false,
+                launch: Some(Launch::Store(p.folder.clone())),
+            })
     }
 }
 
@@ -779,5 +829,30 @@ mod tests {
         assert!(chrome.version.is_empty());
         assert!(!chrome.outdated);
         assert!(inv.status("支付宝", Some("1.0")).is_none());
+    }
+
+    /// A packaged app never appears in the uninstall keys, so its "已安装"
+    /// answer can only come from the package repository. The name test is
+    /// strict: a trailing-word match would invent an installed app.
+    #[test]
+    fn store_packages_answer_installed_and_launch() {
+        let inv = Inventory::with_store(
+            Vec::new(),
+            vec![crate::appx::Local {
+                name: "WhatsApp".into(),
+                version: "2.2647.101.0".into(),
+                folder: r"C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_2.2647.101.0_x64__cv1g1gvanyjgm".into(),
+            }],
+        );
+        let st = inv.status("WhatsApp", None).expect("installed");
+        assert_eq!(st.version, "2.2647.101.0");
+        assert!(!st.outdated, "the Store never told us a target version");
+        assert!(matches!(st.launch, Some(Launch::Store(_))));
+        // Normalisation still applies: case and punctuation are irrelevant.
+        assert!(inv.status("WHATSAPP", None).is_some());
+        assert!(inv.status("WhatsApp!", None).is_some());
+        // But another product whose name merely ends with it is not installed.
+        assert!(inv.status("WhatsApp Business", None).is_none());
+        assert!(inv.status("Telegram Desktop", None).is_none());
     }
 }

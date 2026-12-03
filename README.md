@@ -6,7 +6,40 @@
 
 一个纯净、轻量的原生 Windows 应用商店客户端。数据来自联想应用商店与腾讯软件中心的公开内容接口、GitHub Release、**微软商店官方接口**、**Chocolatey 社区仓库**与 **Scoop 主桶清单**（可再加自定义 JSON 源）；**不含**广告、运营位、捆绑推荐、热搜推广词与遥测上报。
 
-当前版本：**0.23.0**
+当前版本：**0.24.0**
+
+## 0.24.0：微软商店的「已安装」不再是读不到，获取也不再是「跳走就不管了」
+
+微软商店（MSIX）应用有两个老毛病，根子都不在界面：状态读不到，是因为查错了地方；点「获取」跳走，是因为那一步本来就不由我们做。
+
+### 状态：MSIX 不写卸载键
+
+`installed::scan()` 只读三处 Uninstall 注册表键，MSIX 包一个都不写在那里，所以每一条商店行永远匹配不到，卡片永远是「获取」——哪怕应用就在开始菜单里躺着。
+
+新增 `src/appx.rs`，改读每用户的包仓库 `HKCU\…\AppModel\Repository\Packages`：子键名就是包全名（第二段是版本），`DisplayName` 就是应用名，`PackageRootFolder` 是包根目录。本机 465 个包、129 个有可用名字（系统包的 `@{guid?ms-resource://…}` 会被滤掉）。名字严格相等才算命中：`matches_normalized` 那种「尾词匹配」会把「Multi Messenger Hub」认成 Messenger，在这里就会凭空多出一个「已安装」。同名多版本按数值比较保留最新的一版。
+
+### 打开：AUMID 交给激活管理器
+
+已装的商店应用没法直接 CreateProcess。`appx::launch` 从包根目录的 `AppxManifest.xml` 里取第一个 `<Application Id="…">`，拼成 `<family>!<app>`，交给 `IApplicationActivationManager::ActivateApplication`（开始菜单用的就是它），失败再退回 `explorer.exe shell:AppsFolder\<aumid>`。
+
+真机验证：搜 `whatsapp` → 卡片显示「已安装 2.2647.101.0 · 商店版」+「打开」；点「打开」后 `WhatsApp.Root` 进程 3 秒内出现，状态栏「已启动 WhatsApp」。
+
+### 获取：只能交给商店，但结果由我们盯
+
+MSIX 没法在自己软件里装，这一点是实测出来的，不是猜的：
+
+- Store 边缘接口 `packageManifests/<productId>` 只回 `InstallerType: "msstore"` 和 `PackageFamilyName`，**没有任何安装包地址**
+- `displaycatalog` 能拿到 `PackageFormat: MsixBundle` 和依赖清单，但 `PackageUri` 是空的、`PackageDownloadUris: null`
+- Windows Update 的 `client.asmx` 匿名请求被拒（`InvalidSecurity`）；`winget install -s msstore` 在本机 12002 超时
+- `windows` crate 0.62 根本没有 `ApplicationModel::Store`，Rust 侧调不到 `AppInstallManager`
+- `ms-windows-store://download/?ProductId=…` 不认产品 id，只会把商店拉到首页
+
+所以「获取」仍然打开商店的产品页，但不再是点完就不管：状态栏写明「由微软商店安装 · 装好后这里会自动变成「打开」」，并登记一个 10 分钟的监视窗口，每 4 秒重读一次包仓库；装完的瞬间卡片自己翻成「打开」，状态栏提示「已安装完成」并弹一次通知。没装成也不会一直转——窗口到点自己关。
+
+界面上也不再撒谎：商店行的卡片副标题是「微软商店 · 由商店安装」，详情页提示同样，已装的商店行不再显示「重新下载安装包」（本来就没有我们敢下载的包）。
+
+验证：191 tests（6 个 `appx` 测试 + 1 个「商店行答已安装且能打开」测试，其中一个直接读真实包仓库），fmt / clippy -D warnings / release 通过。
+
 
 ## 0.23.0：设置项真的能点了，后台检查学会看时间和网络
 

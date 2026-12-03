@@ -99,6 +99,13 @@ impl App {
             || url.starts_with("store:")
             || url.starts_with("choco:")
     }
+    /// A packaged Store product. Only the Store client may install one: the
+    /// catalogue carries the product id and nothing else, the edge API returns
+    /// no package URL for MSIX rows, and the Windows Update delivery service
+    /// rejects anonymous requests. The shop hands these over instead.
+    pub fn is_store_row(&self) -> bool {
+        self.download_url().starts_with("store:")
+    }
     pub fn score_text(&self) -> String {
         match &self.score {
             Some(serde_json::Value::String(s)) => s.clone(),

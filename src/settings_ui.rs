@@ -15,12 +15,13 @@ use windows::Win32::UI::Shell::{
 
 use crate::app::{
     AppState, BTN_H, GAP, HIT_SET_ADD, HIT_SET_CONCURRENCY, HIT_SET_DIR, HIT_SET_DIR_RESET,
-    HIT_SET_FIELD, HIT_SET_REMOVE, HIT_SET_SELF_CHECK, HIT_SET_SELF_GET, HIT_SET_THEME,
-    HIT_SET_TOGGLE, NAV_W, PAD, STATUS_H, TOP_H, WM_APP_SELFUPDATE, draw_button, in_rect, post,
+    HIT_SET_FIELD, HIT_SET_MOTION, HIT_SET_REMOVE, HIT_SET_SELF_CHECK, HIT_SET_SELF_GET,
+    HIT_SET_THEME, HIT_SET_TOGGLE, NAV_W, PAD, STATUS_H, TOP_H, WM_APP_SELFUPDATE, draw_button,
+    in_rect, post,
 };
 use crate::downloads;
 use crate::gfx;
-use crate::source::{self, Theme};
+use crate::source::{self, MotionStyle, Theme};
 
 /// Built-in feeds in the order they are listed. The label comes from the
 /// settings file's display name, which is exactly what `disabled` stores.
@@ -55,6 +56,11 @@ const THEME_LABELS: [&str; 3] = ["跟随系统", "浅色", "深色"];
 /// "跟随系统" is the only three-glyph label, so it gets its own width; the
 /// other two share the narrow one used by the concurrency chips.
 const THEME_W: [f32; 3] = [84.0, 64.0, 64.0];
+const MOTION_LABELS: [&str; 3] = ["绚丽", "柔和", "减少"];
+const MOTION_W: [f32; 3] = [64.0, 64.0, 64.0];
+const MOTION_STYLES: [MotionStyle; 3] =
+    [MotionStyle::Lively, MotionStyle::Soft, MotionStyle::Reduced];
+const _: () = assert!(MOTION_LABELS.len() == MOTION_W.len());
 // A theme chip without a label used to index past the end of the label array.
 const _: () = assert!(THEME_LABELS.len() == THEME_W.len());
 
@@ -74,6 +80,7 @@ struct Layout {
     dir_reset: D2D_RECT_F,
     conc_chips: Vec<D2D_RECT_F>,
     theme_chips: Vec<D2D_RECT_F>,
+    motion_chips: Vec<D2D_RECT_F>,
     about_card: D2D_RECT_F,
     about_check: D2D_RECT_F,
     about_get: D2D_RECT_F,
@@ -165,7 +172,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
 
     let dir_header_y = y;
     y += HEADER_H;
-    let dir_card = gfx::rect(x0, y, x1, y + CARD_PAD * 2.0 + ROW * 3.0);
+    let dir_card = gfx::rect(x0, y, x1, y + CARD_PAD * 2.0 + ROW * 4.0);
     let dir_row = gfx::rect(
         x0,
         dir_card.top + CARD_PAD,
@@ -186,6 +193,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
     );
     let conc_row = gfx::rect(x0, dir_row.bottom, x1, dir_row.bottom + ROW);
     let theme_row = gfx::rect(x0, conc_row.bottom, x1, conc_row.bottom + ROW);
+    let motion_row = gfx::rect(x0, theme_row.bottom, x1, theme_row.bottom + ROW);
     let chip_y = conc_row.top + (ROW - 30.0) * 0.5;
     // One control column for every two-column row, including the chip rows.
     let control_left = |base: &D2D_RECT_F| base.left + INSET + LABEL_W + COL_GAP;
@@ -206,6 +214,15 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
         .iter()
         .map(|w| {
             let r = chip(chip_x, chip_y.max(theme_row.top + 12.0), *w);
+            chip_x = r.right + 8.0;
+            r
+        })
+        .collect();
+    let mut chip_x = control_left(&motion_row);
+    let motion_chips: Vec<D2D_RECT_F> = MOTION_W
+        .iter()
+        .map(|w| {
+            let r = chip(chip_x, chip_y.max(motion_row.top + 12.0), *w);
             chip_x = r.right + 8.0;
             r
         })
@@ -243,6 +260,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
         dir_reset,
         conc_chips,
         theme_chips,
+        motion_chips,
         about_card,
         about_check,
         about_get,
@@ -302,6 +320,11 @@ pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> 
     for (i, r) in l.theme_chips.iter().enumerate() {
         if in_rect(x, y, *r) {
             return Some((HIT_SET_THEME, i));
+        }
+    }
+    for (i, r) in l.motion_chips.iter().enumerate() {
+        if in_rect(x, y, *r) {
+            return Some((HIT_SET_MOTION, i));
         }
     }
     if in_rect(x, y, l.about_check) {
@@ -397,6 +420,7 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             if on {
                 reload_catalog(st);
             } else {
+                crate::app::invalidate_catalog_load();
                 st.drop_disabled_sources();
                 st.invalidate();
             }
@@ -428,6 +452,21 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             persist(st);
             st.invalidate();
         }
+        HIT_SET_MOTION => {
+            let Some(style) = MOTION_STYLES.get(idx).copied() else {
+                return;
+            };
+            st.settings.motion = style;
+            st.bump_page();
+            persist(st);
+            st.status = match style {
+                MotionStyle::Lively => "动效已设为「绚丽」",
+                MotionStyle::Soft => "动效已设为「柔和」",
+                MotionStyle::Reduced => "动效已设为「减少」",
+            }
+            .to_string();
+            st.invalidate();
+        }
         HIT_SET_THEME => {
             st.settings.theme = match idx {
                 1 => Theme::Light,
@@ -446,7 +485,7 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             match rel.asset {
                 Some(url) => {
                     let name = format!("AllStore {}", rel.version);
-                    let id = st.new_download(&name, &url, None, rel.hash.clone(), false);
+                    let id = st.new_download(&name, &url, None, rel.hash.clone(), None, false);
                     st.start_task(id);
                     st.status = format!("已把 AllStore {} 加入下载队列", rel.version);
                     st.mode = crate::app::Mode::Downloads;
@@ -850,6 +889,59 @@ impl AppState {
                 .center_text(label, *r, 11, on, if on { p.on_accent } else { p.text });
         }
 
+        let motion_row = gfx::rect(x0, theme_row.bottom, l.x1, theme_row.bottom + ROW);
+        self.gfx.line(
+            motion_row.left,
+            motion_row.top,
+            motion_row.right,
+            motion_row.top,
+            p.border,
+            0.6,
+        );
+        self.gfx.text(
+            "界面动效",
+            gfx::rect(
+                motion_row.left + INSET,
+                motion_row.top,
+                motion_row.left + INSET + LABEL_W,
+                motion_row.bottom,
+            ),
+            12,
+            true,
+            p.text,
+        );
+        for (i, (r, label)) in l.motion_chips.iter().zip(MOTION_LABELS).enumerate() {
+            let on = self.settings.motion == MOTION_STYLES[i];
+            let hot = self.hover == Some((HIT_SET_MOTION, i));
+            self.gfx.round(
+                *r,
+                9.0,
+                if on {
+                    p.accent
+                } else if hot {
+                    p.hover
+                } else {
+                    p.subtle
+                },
+            );
+            self.gfx
+                .center_text(label, *r, 11, on, if on { p.on_accent } else { p.text });
+        }
+        if self.system_reduced {
+            self.gfx.text(
+                "Windows 已启用「减少动态效果」，当前自动使用最少动效",
+                gfx::rect(
+                    l.motion_chips.last().unwrap().right + 16.0,
+                    motion_row.top,
+                    l.x1 - INSET,
+                    motion_row.bottom,
+                ),
+                11,
+                false,
+                p.sub,
+            );
+        }
+
         // --- about / self-update ---------------------------------------------
         self.gfx.text(
             "关于",
@@ -1005,8 +1097,17 @@ mod tests {
                 pair[1]
             );
         }
-        for r in l.theme_chips.iter().chain(l.conc_chips.iter()) {
+        for r in l
+            .theme_chips
+            .iter()
+            .chain(l.conc_chips.iter())
+            .chain(l.motion_chips.iter())
+        {
             assert!(r.right <= l.dir_card.right - INSET);
+        }
+        assert_eq!(l.motion_chips.len(), MOTION_LABELS.len());
+        for pair in l.motion_chips.windows(2) {
+            assert!(pair[0].right < pair[1].left);
         }
     }
 
@@ -1060,6 +1161,7 @@ mod tests {
         let column = l.dir_card.left + INSET + LABEL_W + COL_GAP;
         assert_eq!(l.conc_chips[0].left, column);
         assert_eq!(l.theme_chips[0].left, column);
+        assert_eq!(l.motion_chips[0].left, column);
     }
 
     #[test]

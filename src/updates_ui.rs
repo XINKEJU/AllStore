@@ -166,6 +166,7 @@ pub(crate) fn cleanup_temp(live: &[String]) {
 
 /// Headroom kept free on top of the package size. Windows itself, the page
 /// file and other apps need room while a multi-hundred-MB installer lands.
+const MAX_PACKAGE: u64 = 8 * 1024 * 1024 * 1024;
 const DISK_HEADROOM: u64 = 64 * 1024 * 1024;
 
 /// Bytes available to this user on the volume that holds `dir`. `None` when
@@ -247,11 +248,19 @@ fn pe_signature_ok(head: &[u8]) -> bool {
     &head[off..off + 4] == b"PE\0\0"
 }
 
+/// A finished download. `note` is set when the source's digest did not match
+/// and the file was accepted on its signature instead — the caller shows it,
+/// because a green "已下载" with no explanation would claim the digest matched.
+pub(crate) struct Delivered {
+    pub path: String,
+    pub note: Option<String>,
+}
+
 /// Stream a package to Downloads into a temporary `.part` file, then rename
 /// it only after the size, status code and file signature all check out.
 #[cfg(test)]
 pub(crate) fn download_package(name: &str, url: &str, h: usize) -> Result<String, String> {
-    download_package_ex(name, url, h, None, None, false, None)
+    download_package_ex(name, url, h, None, None, false, None, None, None).map(|d| d.path)
 }
 
 /// Task-aware, resumable variant. `resume` asks the server for bytes `[N..]`
@@ -260,6 +269,7 @@ pub(crate) fn download_package(name: &str, url: &str, h: usize) -> Result<String
 /// the file is truncated and rewritten from byte 0. `Content-Length`/Range is
 /// reported before the first byte so the bar always has a whole-file
 /// denominator — typical 1-3 MB installers no longer show an empty bar.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn download_package_ex(
     name: &str,
     url: &str,
@@ -268,10 +278,13 @@ pub(crate) fn download_package_ex(
     cancel: Option<Arc<AtomicBool>>,
     resume: bool,
     expected_hash: Option<&str>,
-) -> Result<String, String> {
+    publisher: Option<&str>,
+    part_key: Option<&str>,
+) -> Result<Delivered, String> {
     let dir = crate::source::load_settings().download_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建下载目录：{}", e))?;
-    let tmp = part_path(name, url).to_string_lossy().to_string();
+    let key = part_key.unwrap_or(url);
+    let tmp = part_path(name, key).to_string_lossy().to_string();
     // A nearly full disk fails in the middle of a large installer, after the
     // user has waited. Refuse to start when even the staging area cannot hold
     // the package plus headroom.
@@ -284,7 +297,8 @@ pub(crate) fn download_package_ex(
         ));
     }
     // Existing bytes are the resume offset. A brand-new download starts at 0.
-    let existing = if resume { partial_bytes(name, url) } else { 0 };
+    let existing = if resume { partial_bytes(name, key) } else { 0 };
+    let effective_existing = Cell::new(existing);
 
     // OpenOptions lets us append on resume and seek/truncate when a server
     // ignores Range. `File::create` would silently discard the partial.
@@ -324,6 +338,14 @@ pub(crate) fn download_package_ex(
 
     let fetch = {
         let mut meta = |size: u64, partial: bool| {
+            if size > MAX_PACKAGE {
+                *space_error.borrow_mut() = Some(format!(
+                    "安装包大小 {} 超过 {} 安全上限，已停止下载",
+                    fmt_size(size),
+                    fmt_size(MAX_PACKAGE)
+                ));
+                return;
+            }
             total_hint.set(size);
             if existing > 0 && !partial {
                 need_reset.set(true);
@@ -343,16 +365,14 @@ pub(crate) fn download_package_ex(
             }
         };
         let mut sink = |chunk: &[u8]| -> bool {
-            if !started.get() {
-                started.set(true);
-                crate::net::log(&format!("DL first chunk {} B", chunk.len()));
-            }
             if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return false;
             }
             if write_error.is_some() || space_error.borrow().is_some() {
                 return false;
             }
+            // A 200 response to a Range request means the server sent the
+            // whole file again. Clear the old bytes before writing anything.
             if !started.replace(true) && need_reset.get() {
                 use std::io::Seek;
                 if let Err(e) = file
@@ -363,7 +383,23 @@ pub(crate) fn download_package_ex(
                     return false;
                 }
                 total = 0;
+                effective_existing.set(0);
                 progress.borrow_mut().set_done(0);
+            }
+            if total == 0 {
+                crate::net::log(&format!("DL first chunk {} B", chunk.len()));
+            }
+            if effective_existing
+                .get()
+                .saturating_add(total as u64)
+                .saturating_add(chunk.len() as u64)
+                > MAX_PACKAGE
+            {
+                *space_error.borrow_mut() = Some(format!(
+                    "安装包超过 {} 安全上限，已停止下载",
+                    fmt_size(MAX_PACKAGE)
+                ));
+                return false;
             }
             if let Err(e) = file.write_all(chunk) {
                 write_error = Some(e.to_string());
@@ -386,7 +422,16 @@ pub(crate) fn download_package_ex(
 
     let outcome = match space_error.into_inner() {
         Some(msg) => Err(msg),
-        None => finalize(&fetch, total, write_error, &tmp, &dir, name, expected_hash),
+        None => finalize(
+            &fetch,
+            total,
+            write_error,
+            &tmp,
+            &dir,
+            name,
+            expected_hash,
+            publisher,
+        ),
     };
     if let Err(e) = &outcome {
         // Keep the partial on a cancellation, transport error or a full disk so
@@ -405,24 +450,64 @@ pub(crate) fn download_package_ex(
     outcome
 }
 
-/// Compare the bytes on disk with the digest advertised by the source. The
-/// caller treats this failure as permanent: the partial is deleted and no
-/// source failover is attempted, since another host would ship other bytes.
-fn verify_hash(tmp: &str, want: &str, name: &str) -> Result<(), String> {
+/// Compare the bytes on disk with the digest advertised by the source.
+///
+/// A mismatch is usually final: another host would ship other bytes, and a
+/// truncated or corrupted transfer must never be handed to the installer.
+/// There is one exception — a package that points at a vendor's "latest"
+/// address records the digest of the build that existed when it was published.
+/// The vendor republishes that address, the digest can never match again, and
+/// blocking the row forever is not caution but a bug. For those, the file is
+/// accepted when Windows can verify an Authenticode signature whose signer is
+/// the publisher the feed already named. Anything less is still refused, and
+/// the returned note says which of the two happened.
+pub(crate) fn verify_hash(
+    tmp: &str,
+    want: &str,
+    name: &str,
+    publisher: Option<&str>,
+) -> Result<Option<String>, String> {
     let actual = crate::hash::sha256_file(std::path::Path::new(tmp))?;
     if actual.eq_ignore_ascii_case(want) {
-        return Ok(());
+        return Ok(None);
     }
     net::log(&format!(
         "DL hash mismatch name={} want={} got={}",
         name, want, actual
     ));
-    Err(format!(
-        "SHA256 校验不通过：{} 的安装包内容与来源公布的不一致，已丢弃该文件",
-        name
-    ))
+    let short = |h: &str| h[..h.len().min(12)].to_string();
+    let Some(claim) = publisher.filter(|p| !p.trim().is_empty()) else {
+        return Err(format!(
+            "SHA256 校验不通过：{} 的安装包内容与来源公布的不一致（来源 {}…，实际 {}…），已丢弃该文件",
+            name,
+            short(want),
+            short(&actual)
+        ));
+    };
+    match crate::signature::signer(std::path::Path::new(tmp)) {
+        Ok(signer) if crate::signature::names_overlap(&signer, claim) => {
+            net::log(&format!(
+                "DL hash drift accepted name={} signer={} claim={}",
+                name, signer, claim
+            ));
+            Ok(Some(signer))
+        }
+        // A signature that belongs to someone else is worse than no signature:
+        // it proves the bytes are not the vendor's current build.
+        Ok(signer) => Err(format!(
+            "SHA256 校验不通过，且文件的签名者是「{}」，与来源标注的「{}」不符，已丢弃该文件",
+            signer, claim
+        )),
+        Err(why) => Err(format!(
+            "SHA256 校验不通过（来源 {}…，实际 {}…），{}",
+            short(want),
+            short(&actual),
+            why
+        )),
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize(
     fetch: &Result<net::Fetch, String>,
     total: usize,
@@ -431,7 +516,8 @@ fn finalize(
     dir: &str,
     name: &str,
     expected_hash: Option<&str>,
-) -> Result<String, String> {
+    publisher: Option<&str>,
+) -> Result<Delivered, String> {
     if let Some(e) = write_error {
         return Err(format!("写盘失败：{}", e));
     }
@@ -464,8 +550,9 @@ fn finalize(
     // GitHub release assets). Comparing it here catches a truncated transfer
     // that happens to have the right length, a CDN serving a different build
     // and a corrupted resume. The partial is discarded on mismatch.
+    let mut note = None;
     if let Some(want) = expected_hash {
-        verify_hash(tmp, want, name)?;
+        note = verify_hash(tmp, want, name, publisher)?;
     }
     // A rename is free, but a Downloads folder on another volume needs a full
     // second copy of the package.
@@ -490,7 +577,18 @@ fn finalize(
         ext,
         meta.final_url.split('/').nth(2).unwrap_or("?")
     ));
-    Ok(path)
+    Ok(Delivered { path, note })
+}
+
+/// Re-check a finished file immediately before it is executed. Restored
+/// tasks and files left in Downloads can change after their download passed.
+pub(crate) fn validate_package_file(path: &str) -> Result<(), String> {
+    let mut probe = File::open(path).map_err(|e| format!("无法校验安装包：{}", e))?;
+    let ext = extension_of(path);
+    if !looks_like_package(&mut probe, &ext) {
+        return Err("安装包内容已变化或格式无效，拒绝执行".into());
+    }
+    Ok(())
 }
 
 /// Write bytes the app already holds into the download folder.
@@ -531,8 +629,10 @@ pub(crate) fn write_package(
         return Err("包内文件不是有效的安装程序".into());
     }
     drop(probe);
+    // Bytes unpacked from the package itself describe themselves, so there is
+    // no "latest address" to drift here: a mismatch stays fatal.
     if let Some(want) = expected_hash
-        && let Err(e) = verify_hash(&tmp, want, name)
+        && let Err(e) = verify_hash(&tmp, want, name, None).map(|_| ())
     {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -1229,7 +1329,7 @@ impl AppState {
         let Some(u) = self.updates.get(i).cloned() else {
             return;
         };
-        let id = self.new_download(&u.name, &u.url, u.logo.clone(), u.hash.clone(), false);
+        let id = self.new_download(&u.name, &u.url, u.logo.clone(), u.hash.clone(), None, false);
         self.start_task(id);
     }
 
@@ -1268,7 +1368,7 @@ impl AppState {
         }
         let mut ids: Vec<u64> = Vec::new();
         for (name, url, logo, hash) in items {
-            let id = self.new_download(&name, &url, logo, hash, false);
+            let id = self.new_download(&name, &url, logo, hash, None, false);
             if ids.contains(&id) {
                 continue;
             }
@@ -1526,12 +1626,12 @@ mod tests {
         }
         assert_eq!(partial_bytes(name, url), cut, "seed partial is wrong size");
 
-        let resumed = download_package_ex(name, url, 0, None, None, true, None)
+        let resumed = download_package_ex(name, url, 0, None, None, true, None, None, None)
             .expect("resume must complete the package");
         let clean = download_package("AllStore-resume-self-test-clean", url, 0)
             .expect("clean download must succeed");
 
-        let a = std::fs::read(&resumed).unwrap();
+        let a = std::fs::read(&resumed.path).unwrap();
         let b = std::fs::read(&clean).unwrap();
         println!("resumed={} bytes clean={} bytes", a.len(), b.len());
         assert_eq!(a.len(), b.len(), "resumed file size differs");
@@ -1539,7 +1639,7 @@ mod tests {
         assert_eq!(a, b, "resumed bytes differ from a clean download");
         assert_eq!(partial_bytes(name, url), 0, ".part must be gone");
 
-        std::fs::remove_file(&resumed).unwrap();
+        std::fs::remove_file(&resumed.path).unwrap();
         std::fs::remove_file(&clean).unwrap();
     }
 
@@ -1555,11 +1655,19 @@ mod tests {
         ));
         std::fs::write(&path, b"MZ installer bytes").unwrap();
         let good = crate::hash::sha256_file(&path).unwrap();
-        assert!(verify_hash(&path.to_string_lossy(), &good, "工具").is_ok());
-        assert!(verify_hash(&path.to_string_lossy(), &good.to_ascii_uppercase(), "工具").is_ok());
+        assert!(verify_hash(&path.to_string_lossy(), &good, "工具", None).is_ok());
+        assert!(
+            verify_hash(
+                &path.to_string_lossy(),
+                &good.to_ascii_uppercase(),
+                "工具",
+                None
+            )
+            .is_ok()
+        );
 
         std::fs::write(&path, b"MZ tampered bytes!!").unwrap();
-        let err = verify_hash(&path.to_string_lossy(), &good, "工具").unwrap_err();
+        let err = verify_hash(&path.to_string_lossy(), &good, "工具", None).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert!(err.contains("SHA256"), "unexpected error: {err}");
         assert!(crate::hash::is_mismatch(&err));
@@ -1568,5 +1676,39 @@ mod tests {
             "https://cdn/x.exe",
             &err
         ));
+    }
+
+    /// Real vendor payload, deliberately wrong source digest: a valid Google
+    /// signature must save it, while a false publisher claim must not.
+    #[test]
+    #[ignore = "requires live network and downloads the Chrome MSI"]
+    fn live_chocolatey_drift_requires_the_right_signer() {
+        use crate::choco::Install;
+        let Install::Link { url, .. } = crate::choco::resolve("choco:googlechrome").unwrap() else {
+            panic!("Chrome is expected to be a linked package");
+        };
+        let bytes = net::fetch_binary_limited(&url, 256 * 1024 * 1024).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("allstore-chrome-drift-{}.msi", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let wrong = "00".repeat(32);
+        let note = verify_hash(
+            &path.to_string_lossy(),
+            &wrong,
+            "Google Chrome",
+            Some("Google LLC."),
+        )
+        .expect("Google's valid signature must cover a stale source digest")
+        .expect("signer-vouched delivery must carry a note");
+        assert!(note.contains("Google"), "unexpected signer: {note}");
+        let err = verify_hash(
+            &path.to_string_lossy(),
+            &wrong,
+            "Google Chrome",
+            Some("Contoso Software"),
+        )
+        .unwrap_err();
+        assert!(err.contains("签名者"), "unexpected refusal: {err}");
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -38,6 +38,14 @@ pub struct TaskSnapshot {
     /// opening the file instead of running it (see `downloads::install_task`).
     #[serde(default)]
     pub portable: bool,
+    /// Vendor the feed named, kept so a resumed task can still settle a stale
+    /// digest against the file's signature.
+    #[serde(default)]
+    pub publisher: Option<String>,
+    /// "digest was stale, signature vouched for it" — persisted so the badge
+    /// does not disappear on restart and make the file look verified.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// A stable, textual form of `DlState` so a future state addition cannot make
@@ -222,6 +230,8 @@ mod tests {
             path: None,
             error: None,
             portable: false,
+            publisher: None,
+            note: None,
         }];
         let s = serde_json::to_string(&v).unwrap();
         let back: Vec<TaskSnapshot> = serde_json::from_str(&s).unwrap();

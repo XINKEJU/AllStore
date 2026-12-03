@@ -383,6 +383,9 @@ fn parse_entry(entry: &str) -> Option<App> {
         source: Some(NAME.into()),
         category: Some(category.to_string()),
         hash: None,
+        // Kept verbatim: it is the claim a drifted package's signature has to
+        // match, and trimming "LLC." here would only make that check weaker.
+        publisher: Some(author.trim().to_string()).filter(|a| !a.is_empty()),
         portable: false,
     })
 }

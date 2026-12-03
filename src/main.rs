@@ -24,6 +24,7 @@ mod persist;
 mod scoop;
 mod selfupdate;
 mod settings_ui;
+mod signature;
 mod source;
 mod store;
 mod toast;

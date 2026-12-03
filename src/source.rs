@@ -104,6 +104,18 @@ pub enum Theme {
     Dark,
 }
 
+/// How much motion the interface uses. `Soft` is the Windows-like default;
+/// `Lively` adds a longer, springier transition; `Reduced` keeps only a short
+/// colour fade. The system accessibility flag always wins over this choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MotionStyle {
+    Lively,
+    #[default]
+    Soft,
+    Reduced,
+}
+
 /// User-editable configuration. Absent file = every built-in source on and
 /// every option at its default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +127,8 @@ pub struct Settings {
     pub custom: Vec<CustomSource>,
     #[serde(default)]
     pub theme: Theme,
+    #[serde(default)]
+    pub motion: MotionStyle,
     /// Empty = `%USERPROFILE%\Downloads`.
     #[serde(default)]
     pub download_dir: String,
@@ -129,6 +143,7 @@ impl Default for Settings {
             disabled: Vec::new(),
             custom: Vec::new(),
             theme: Theme::System,
+            motion: MotionStyle::Soft,
             download_dir: String::new(),
             max_concurrent: 0,
         }
@@ -673,8 +688,11 @@ pub fn catalog(
 
     // Every row must have a link that answers before it reaches the UI: the
     // catalog's own `url` fields are not trustworthy on their own.
-    let mut merged = dedup(out);
+    // Probe before name deduplication: if the preferred source is dead, a
+    // same-named row from another source must still be available to survive.
+    let mut merged = out;
     let repair = repair_links(token, &mut merged, note);
+    let merged = dedup(merged);
     if repair.dropped > 0 {
         warnings.push(format!(
             "{} 个应用没有可用的下载地址，已隐藏",
@@ -885,6 +903,7 @@ fn tencent() -> Result<Vec<App>, String> {
                 source: Some(TENCENT.into()),
                 category: Some(label.to_string()),
                 hash: None,
+                publisher: None,
                 portable: false,
             });
         }
@@ -1286,7 +1305,21 @@ fn parse_custom(item: &serde_json::Value, source: &str) -> Option<App> {
         dl_b: None,
         is_advert: None,
         source: Some(source.to_string()),
-        category: text("category"),
+        category: text("category").map(|c| {
+            if crate::app::CATEGORIES
+                .iter()
+                .any(|item| item.aliases.contains(&c.as_str()))
+            {
+                c
+            } else {
+                crate::classify::category(&format!(
+                    "{} {}",
+                    item.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    c
+                ))
+                .to_string()
+            }
+        }),
         // A malformed digest is ignored (the file is simply not verified)
         // instead of making every download from the feed fail forever.
         hash: item
@@ -1295,6 +1328,11 @@ fn parse_custom(item: &serde_json::Value, source: &str) -> Option<App> {
             .or_else(|| item.get("sha256sum"))
             .and_then(|v| v.as_str())
             .and_then(crate::hash::normalize),
+        // A custom feed may name the vendor; when it does, a stale digest can
+        // be settled by the file's signature instead of failing the download.
+        publisher: text("publisher")
+            .or_else(|| text("author"))
+            .or_else(|| text("vendor")),
         portable: false,
     })
 }
@@ -1511,6 +1549,10 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.custom[0].name, "我的内网源");
         assert_eq!(parsed.disabled, vec!["腾讯".to_string()]);
+        assert_eq!(s.motion, MotionStyle::Soft);
+        assert_eq!(parsed.motion, MotionStyle::Soft);
+        let lively: Settings = serde_json::from_str(r#"{"motion":"lively"}"#).unwrap();
+        assert_eq!(lively.motion, MotionStyle::Lively);
     }
 
     /// Live check: the Tencent feed must answer with usable rows. Run with
@@ -1543,6 +1585,7 @@ mod tests {
             category: None,
             hash: None,
             portable: false,
+            publisher: None,
         }
     }
 

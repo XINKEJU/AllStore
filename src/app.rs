@@ -99,33 +99,123 @@ impl Motion {
         self.target = v;
     }
     /// Advance one frame. Returns true while more frames are needed.
+    /// Default-rate wrapper kept for the animation unit tests.
+    #[cfg(test)]
     fn step(&mut self, dt: f32) -> bool {
+        self.step_tuned(dt, 14.0)
+    }
+
+    /// Damping rate is chosen by the active motion profile. Reduced motion
+    /// settles in ~125 ms; the lively profile takes a little longer to show
+    /// its stagger, without any frame-rate-dependent step size.
+    fn step_tuned(&mut self, dt: f32, rate: f32) -> bool {
         let d = self.target - self.value;
         if d.abs() < 0.001 {
             self.value = self.target;
             return false;
         }
-        // ~14/s damping: 95% of the distance in ~215 ms, whatever the refresh
-        // rate happens to be (the step is time-based, not per-frame).
-        self.value += d * (dt * 14.0).min(1.0);
+        self.value += d * (dt * rate).min(1.0);
         true
     }
 
     /// Spring step with a small, deliberate overshoot. Used only by the
     /// navigation pill, where a touch of weight makes a click feel physical;
     /// every other surface keeps the calmer exponential `step`.
+    /// Default-spring wrapper kept for the animation unit tests.
+    #[cfg(test)]
     fn step_spring(&mut self, dt: f32, velocity: &mut f32) -> bool {
+        self.step_spring_tuned(dt, velocity, 210.0, 23.0)
+    }
+
+    /// Lively uses lower damping and a visible overshoot; Reduced uses high
+    /// damping so the pill arrives without bouncing.
+    fn step_spring_tuned(
+        &mut self,
+        dt: f32,
+        velocity: &mut f32,
+        stiffness: f32,
+        damping: f32,
+    ) -> bool {
         let d = self.target - self.value;
         if d.abs() < 0.001 && velocity.abs() < 0.01 {
             self.value = self.target;
             *velocity = 0.0;
             return false;
         }
-        let accel = d * 210.0 - *velocity * 23.0;
+        let accel = d * stiffness - *velocity * damping;
         *velocity += accel * dt;
         self.value += *velocity * dt;
         true
     }
+}
+
+/// One numeric recipe behind all visual motion. Keeping it in one place means
+/// switching intensity changes duration, distance and springiness together,
+/// instead of producing a fast animation that still travels too far.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MotionProfile {
+    rate: f32,
+    stiffness: f32,
+    damping: f32,
+    hover_lift: f32,
+    entry_drop: f32,
+    slide: f32,
+    glow: f32,
+    stagger: f32,
+}
+
+impl MotionProfile {
+    fn for_style(style: source::MotionStyle) -> Self {
+        match style {
+            source::MotionStyle::Lively => Self {
+                rate: 9.5,
+                stiffness: 180.0,
+                damping: 18.0,
+                hover_lift: 6.0,
+                entry_drop: 24.0,
+                slide: 14.0,
+                glow: 1.0,
+                stagger: 0.045,
+            },
+            source::MotionStyle::Soft => Self {
+                rate: 14.0,
+                stiffness: 210.0,
+                damping: 23.0,
+                hover_lift: 4.0,
+                entry_drop: 18.0,
+                slide: 10.0,
+                glow: 0.65,
+                stagger: 0.028,
+            },
+            source::MotionStyle::Reduced => Self {
+                rate: 24.0,
+                stiffness: 320.0,
+                damping: 38.0,
+                hover_lift: 1.0,
+                entry_drop: 3.0,
+                slide: 2.0,
+                glow: 0.0,
+                stagger: 0.006,
+            },
+        }
+    }
+}
+
+/// Windows' own "animation effects" accessibility flag. A false return from
+/// SPI_GETCLIENTAREAANIMATION means the OS asked us to keep transitions to a
+/// minimum; a failure to query keeps the application's own setting.
+fn system_reduce_motion() -> bool {
+    let mut enabled: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut i32 as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    ok && enabled == 0
 }
 
 /// Set once the cached catalog is on screen. `start_load` reads it to word
@@ -135,7 +225,7 @@ static CACHE_WARM: AtomicBool = AtomicBool::new(false);
 
 /// Incremented every time a catalog load is kicked off (startup, settings
 /// source change). Only the newest result is allowed to replace the catalog.
-static DATA_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static DATA_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A registry walk touches every uninstall key; at most one may be in flight
 /// so repeated WM_ACTIVATEAPP messages never pile up work.
@@ -331,6 +421,8 @@ pub const HIT_TOP_UPDATES: u8 = 44;
 pub const HIT_SET_GEAR: u8 = 45;
 /// Retry the initial catalog fetch from the failure empty-state card.
 pub const HIT_RETRY_CATALOG: u8 = 46;
+/// Motion intensity chip on the settings page.
+pub const HIT_SET_MOTION: u8 = 48;
 /// The thin scroll indicator is a real control: click the track to jump,
 /// drag the thumb to scroll continuously.
 pub const HIT_SCROLL_BAR: u8 = 47;
@@ -370,7 +462,9 @@ pub enum Payload {
     },
     DlDone {
         id: u64,
-        result: Result<String, String>,
+        /// `Delivered` rather than a bare path: the note explains a file that
+        /// was accepted on its signature after the source's digest went stale.
+        result: Result<crate::updates_ui::Delivered, String>,
     },
     UpdateProgress(usize, usize),
     UpdateDone(Result<update::CheckResult, String>),
@@ -950,6 +1044,9 @@ pub struct AppState {
     /// User preferences (enabled sources, custom sources, theme, download
     /// folder, concurrency), persisted next to the catalog cache.
     pub settings: source::Settings,
+    /// Cached result of the OS accessibility flag, refreshed on
+    /// WM_SETTINGCHANGE. It overrides the in-app intensity selector.
+    pub(crate) system_reduced: bool,
     /// Text currently being typed into a settings field, if any.
     pub field: Option<Field>,
     pub field_caret: usize,
@@ -1140,6 +1237,7 @@ impl AppState {
             badge_count: u32::MAX,
             badge_hicon: None,
             settings: source::load_settings(),
+            system_reduced: system_reduce_motion(),
             field: None,
             field_caret: 0,
             src_name: Vec::new(),
@@ -1186,7 +1284,9 @@ impl AppState {
         state.refresh_updates_local();
         // Paint the previous session's catalog immediately; the background
         // refresh started by `start_load` swaps in fresh rows when it lands.
-        if let Some(c) = catcache::load() {
+        if let Some(mut c) = catcache::load() {
+            c.apps
+                .retain(|a| !state.settings.disabled.iter().any(|d| d == a.origin()));
             let age = catcache::age_text(c.saved_at);
             let n = c.apps.len();
             state.update_catalog = c.apps.clone();
@@ -1753,7 +1853,41 @@ impl AppState {
     /// minutes to add rows nobody has scrolled to yet is the wrong trade. Rows
     /// the catalog already carries are skipped (same product, another source)
     /// and the scroll offset survives.
+    /// The aggregate snapshot is taken before the three background shelves
+    /// finish. If another reload races them, do not erase rows already painted
+    /// just because that particular snapshot did not include them yet.
+    fn preserve_async_shelves(&self, mut apps: Vec<App>) -> Vec<App> {
+        let disabled = &self.settings.disabled;
+        let shelves = [crate::store::NAME, crate::choco::NAME, crate::scoop::NAME];
+        for name in shelves {
+            if disabled.iter().any(|d| d == name) {
+                continue;
+            }
+            let have: HashSet<String> = apps
+                .iter()
+                .filter(|a| a.origin() == name)
+                .map(|a| a.id.clone())
+                .collect();
+            let names: HashSet<String> = apps.iter().map(|a| source::normalise(&a.name)).collect();
+            for a in self.home.iter().filter(|a| a.origin() == name) {
+                if !have.contains(&a.id) && !names.contains(&source::normalise(&a.name)) {
+                    apps.push(a.clone());
+                }
+            }
+        }
+        apps
+    }
+
     pub(crate) fn merge_shelf(&mut self, source: &str, rows: Vec<App>) {
+        // A background refresh can finish after the user turns the source off.
+        // Do not let it quietly repopulate the shelf.
+        if crate::source::load_settings()
+            .disabled
+            .iter()
+            .any(|d| d == source)
+        {
+            return;
+        }
         if rows.is_empty() {
             return;
         }
@@ -1820,24 +1954,73 @@ impl AppState {
     /// just the next launch: a card that fails on click is worse than a card
     /// that was never shown.
     pub(crate) fn prune_source_shelf(&mut self, source: &str, keep: &[App]) {
-        let ids: HashSet<&str> = keep.iter().map(|a| a.id.as_str()).collect();
-        let before = self.home.len();
-        self.home
-            .retain(|a| a.origin() != source || ids.contains(a.id.as_str()));
-        self.update_catalog
-            .retain(|a| a.origin() != source || ids.contains(a.id.as_str()));
-        let removed = before.saturating_sub(self.home.len());
-        if removed == 0 {
+        if crate::source::load_settings()
+            .disabled
+            .iter()
+            .any(|d| d == source)
+        {
             return;
         }
+        // A refresh is a replacement, not just a deletion pass. Replacing
+        // same-id rows in place matters for Chocolatey: the feed author is the
+        // publisher claim used when a vendor's "latest" digest has drifted.
+        let fresh: HashMap<String, App> = keep.iter().cloned().map(|a| (a.id.clone(), a)).collect();
+        let before = self.home.len();
+        let mut seen = HashSet::new();
+        let mut updated = 0usize;
+        let replace = |a: &mut App| {
+            if a.origin() == source
+                && let Some(newer) = fresh.get(&a.id)
+            {
+                seen.insert(a.id.clone());
+                updated += 1;
+                *a = newer.clone();
+            }
+            a.origin() == source
+        };
+        self.home.retain_mut(replace);
+        self.update_catalog.retain_mut(|a| {
+            if a.origin() == source
+                && let Some(newer) = fresh.get(&a.id)
+            {
+                *a = newer.clone();
+            }
+            a.origin() == source || seen.contains(&a.id)
+        });
+        // Rows absent from the old shelf are new; do not append them twice to
+        // the update catalogue if the caller already merged them.
+        let home_names: HashSet<String> = self
+            .home
+            .iter()
+            .map(|a| source::normalise(&a.name))
+            .collect();
+        let missing: Vec<App> = keep
+            .iter()
+            .filter(|a| {
+                !seen.contains(&a.id)
+                    && !self.home.iter().any(|old| {
+                        old.origin() != source
+                            && source::normalise(&old.name) == source::normalise(&a.name)
+                    })
+            })
+            .filter(|a| !home_names.contains(&source::normalise(&a.name)) || seen.contains(&a.id))
+            .cloned()
+            .collect();
+        let added = missing.len();
+        self.update_catalog.extend(missing.iter().cloned());
+        self.home.extend(missing);
+        let removed = before.saturating_sub(self.home.len() - added);
         net::log(&format!(
-            "SHELF pruned source={} removed={} total={}",
+            "SHELF replaced source={} updated={} added={} removed={} total={}",
             source,
+            updated,
+            added,
             removed,
             self.home.len()
         ));
-        // A search result is a snapshot of the query: pruning it underneath
-        // the user would look like the search changed its mind.
+        if added == 0 && updated == 0 && removed == 0 {
+            return;
+        }
         if self.mode != Mode::Browse || !self.search.is_empty() {
             self.invalidate();
             return;
@@ -1862,9 +2045,20 @@ impl AppState {
                 .collect()
         };
         self.set_apps_opts(rows, &title, false);
+        let mut parts = Vec::new();
+        if updated > 0 {
+            parts.push(format!("更新 {} 款", updated));
+        }
+        if added > 0 {
+            parts.push(format!("新增 {} 款", added));
+        }
+        if removed > 0 {
+            parts.push(format!("隐藏 {} 款", removed));
+        }
         self.status = format!(
-            "已隐藏 {} 款无法直接安装的软件包  ·  共 {} 款",
-            removed,
+            "{}（{}）  ·  共 {} 款",
+            title,
+            parts.join("，"),
             self.apps.len()
         );
     }
@@ -2106,15 +2300,18 @@ impl AppState {
         // Whatever the viewport shows should never wait for another wheel
         // notch: the queue is refilled from the visible window each frame.
         self.queue_visible_icons();
-        let mut live = self.hover_anim.step(dt);
+        let m = self.motion_profile();
+        let mut live = self.hover_anim.step_tuned(dt, m.rate);
         self.nav_pill.set(self.nav_y(self.active_nav));
-        live |= self.nav_pill.step_spring(dt, &mut self.nav_pill_v);
+        live |= self
+            .nav_pill
+            .step_spring_tuned(dt, &mut self.nav_pill_v, m.stiffness, m.damping);
         self.nav_pill_vis
             .set(if self.pill_visible() { 1.0 } else { 0.0 });
-        live |= self.nav_pill_vis.step(dt);
-        live |= self.page_anim.step(dt);
-        live |= self.entry_anim.step(dt);
-        live |= self.status_anim.step(dt);
+        live |= self.nav_pill_vis.step_tuned(dt, m.rate);
+        live |= self.page_anim.step_tuned(dt, m.rate);
+        live |= self.entry_anim.step_tuned(dt, m.rate);
+        live |= self.status_anim.step_tuned(dt, m.rate);
         // The scroll curve owns `scroll_frac` while a wheel notch, a paged
         // jump or a track click is animating. It is Chromium's curve, so the
         // page eases in and out and lands exactly on the target; consecutive
@@ -2307,6 +2504,16 @@ impl AppState {
         }
     }
 
+    /// Effective animation recipe. System reduced-motion always wins.
+    pub(crate) fn motion_profile(&self) -> MotionProfile {
+        let style = if self.system_reduced {
+            source::MotionStyle::Reduced
+        } else {
+            self.settings.motion
+        };
+        MotionProfile::for_style(style)
+    }
+
     /// Sidebar rows are only highlighted while a catalog page is open.
     fn pill_visible(&self) -> bool {
         !matches!(self.mode, Mode::Updates | Mode::Downloads | Mode::Settings)
@@ -2314,7 +2521,7 @@ impl AppState {
 
     /// Play the content slide and staggered card entry. Both restart from
     /// zero so a fast double navigation never accumulates stale progress.
-    fn bump_page(&mut self) {
+    pub(crate) fn bump_page(&mut self) {
         self.page_anim.snap(0.0);
         self.page_anim.set(1.0);
         self.entry_anim.snap(0.0);
@@ -2897,6 +3104,7 @@ impl AppState {
             &url,
             app.logo_url().map(str::to_string),
             app.hash.clone(),
+            app.publisher.clone(),
             app.portable,
         );
         self.start_task(id);
@@ -3337,7 +3545,7 @@ impl AppState {
         self.gfx.push_clip(gfx::rect(NAV_W, TOP_H, w, h - STATUS_H));
         // Enter animations slide the new page up a few DIPs. The transform is
         // applied inside the clip so the header and status bar never move.
-        let slide = (1.0 - self.page_anim.value) * 10.0;
+        let slide = (1.0 - self.page_anim.value) * self.motion_profile().slide;
         if slide > 0.2 {
             self.gfx.translate(0.0, slide);
         }
@@ -3500,6 +3708,20 @@ impl AppState {
         );
         self.gfx
             .fill(gfx::rect(0.0, TOP_H - 1.0, w, TOP_H), p.border);
+        let m = self.motion_profile();
+        if m.glow > 0.0 {
+            let t = self.entry_anim.value;
+            let pulse = (t * (1.0 - t) * 4.0).max(0.0);
+            if pulse > 0.01 {
+                let travel = (w - 220.0).max(0.0) * t;
+                self.gfx.vgradient(
+                    gfx::rect(travel + 30.0, TOP_H - 5.0, travel + 250.0, TOP_H - 1.0),
+                    2.0,
+                    p.accent.with_alpha(0.0),
+                    p.accent.with_alpha((0.32 * pulse * m.glow).min(0.32)),
+                );
+            }
+        }
 
         // The real application icon, decoded once from the same PNG the
         // installer uses. It already carries its own rounded corners and a
@@ -3980,10 +4202,11 @@ impl AppState {
                 .max(self.hover_amt(HIT_INSTALL, i));
             // Cards rise in a short wave when a page opens. The delay is
             // capped so even the last visible row settles within ~400 ms.
-            let delay = (i as f32 * 0.028).min(0.28);
+            let m = self.motion_profile();
+            let delay = (i as f32 * m.stagger).min(m.stagger * 12.0);
             let t = (self.entry_anim.value - delay).clamp(0.0, 1.0);
             let eased = 1.0 - (1.0 - t) * (1.0 - t);
-            let lift = 3.0 * hov - (1.0 - eased) * 16.0;
+            let lift = m.hover_lift * hov - (1.0 - eased) * m.entry_drop;
             let (x0, y0, x1, y1) = (card.0, card.1 - lift, card.2, card.3 - lift);
             let card = (x0, y0, x1, y1);
             let r = gfx::rect(x0, y0, x1, y1);
@@ -3993,8 +4216,24 @@ impl AppState {
                 p.card.mix(p.accent_soft, 0.55 * hov),
                 p.card.mix(p.bg, 0.24).mix(p.accent_soft, 0.40 * hov),
             );
-            self.gfx
-                .outline(r, 16.0, p.border.mix(p.accent, hov), 0.9 + hov);
+            // A short highlight travels across each card as it enters; it is
+            // derived from the existing stagger progress, so it costs no extra
+            // animation clock and stops completely once the page settles.
+            let glow = (eased * (1.0 - eased) * 4.0).max(0.0) * m.glow;
+            self.gfx.outline(
+                r,
+                16.0,
+                p.border.mix(p.accent, (hov + glow * 0.30).min(1.0)),
+                0.9 + hov + glow * 0.5,
+            );
+            if glow > 0.02 {
+                let width = (x1 - x0 - 44.0).max(0.0) * eased;
+                self.gfx.round(
+                    gfx::rect(x0 + 22.0, y0 + 2.0, x0 + 22.0 + width, y0 + 4.0),
+                    1.0,
+                    p.accent.with_alpha((glow * 0.42).min(0.42)),
+                );
+            }
 
             let icon = gfx::rect(x0 + 16.0, y0 + 16.0, x0 + 80.0, y0 + 80.0);
             let key = a.logo_url().unwrap_or("");
@@ -4068,6 +4307,16 @@ impl AppState {
                     DlState::Downloading => format!("{}  ·  下载中", pct),
                     DlState::Queued => "等待下载…".into(),
                     DlState::Paused => format!("{}  ·  已暂停，点击继续", pct),
+                    DlState::Done
+                        if self
+                            .apps
+                            .get(i)
+                            .and_then(|a| self.task_for(&a.name))
+                            .and_then(|t| t.note.as_deref())
+                            .is_some() =>
+                    {
+                        "已下载  ·  来源摘要过期，签名已核验".into()
+                    }
                     DlState::Done if self.card_portable(i) => "已下载  ·  点击打开位置".into(),
                     DlState::Done => "已下载  ·  点击安装".into(),
                     DlState::Failed => self
@@ -4314,7 +4563,14 @@ impl AppState {
 
         let hint = Self::detail_progress_text_rect(w);
         if let Some((state, _frac, pct)) = &task {
-            let caption = if *state == DlState::Done && self.detail_portable() {
+            let signature_note = self
+                .apps
+                .get(self.detail_index)
+                .and_then(|a| self.task_for(&a.name))
+                .and_then(|t| t.note.as_deref());
+            let caption = if *state == DlState::Done && signature_note.is_some() {
+                "已下载  ·  来源摘要已过期，文件签名已核验".to_string()
+            } else if *state == DlState::Done && self.detail_portable() {
                 "已下载  ·  便携包，点击右侧打开所在文件夹".to_string()
             } else if *state == DlState::Done {
                 "已下载  ·  点击「安装」运行安装包".to_string()
@@ -4807,6 +5063,16 @@ impl AppState {
                 if self.settings.theme == source::Theme::System {
                     self.apply_theme();
                 }
+                // The accessibility toggle can flip while the window is idle.
+                // With the pacer stopped there is no other repaint, so without
+                // this the settings hint stays stale until the next click even
+                // though motion_profile() already switched to Reduced.
+                let reduced = system_reduce_motion();
+                let changed = reduced != self.system_reduced;
+                self.system_reduced = reduced;
+                if changed {
+                    self.invalidate();
+                }
                 None
             }
             WM_SIZE => {
@@ -5156,6 +5422,7 @@ impl AppState {
                     classes.len(),
                     apps.len()
                 ));
+                let apps = self.preserve_async_shelves(apps);
                 let n = apps.len();
                 self.load_error = None;
                 self.token = token;
@@ -5556,6 +5823,13 @@ pub(crate) fn source_chips(
 }
 
 /// Kick off the initial network load on a worker thread.
+/// Invalidate an in-flight aggregate when source settings change. The next
+/// explicit reload starts a new epoch; old results must not restore a source
+/// the user just switched off.
+pub(crate) fn invalidate_catalog_load() {
+    DATA_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn start_load(hwnd_usize: usize) {
     let warm = CACHE_WARM.load(Ordering::Relaxed);
     let epoch = DATA_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
@@ -5593,7 +5867,11 @@ pub fn start_load(hwnd_usize: usize) {
         // The Store shelf runs on its own clock: ~45 requests that each take
         // seconds, so it never sits in front of the catalog that just painted.
         // It writes its own cache and hands the rows over when they arrive.
-        if !crate::store::is_fresh() {
+        let store_on = !crate::source::load_settings()
+            .disabled
+            .iter()
+            .any(|d| d == crate::store::NAME);
+        if store_on && !crate::store::is_fresh() {
             let mut tick = |done: usize, total: usize| {
                 post(
                     hwnd_usize,
@@ -6536,5 +6814,17 @@ mod tests {
         }
         let rest = rest.expect("the curve must finish");
         assert!(rest - 0.88 < 0.30, "settled after {} s", rest - 0.88);
+    }
+
+    #[test]
+    fn motion_profiles_keep_duration_and_distance_in_the_same_order() {
+        let lively = MotionProfile::for_style(source::MotionStyle::Lively);
+        let soft = MotionProfile::for_style(source::MotionStyle::Soft);
+        let reduced = MotionProfile::for_style(source::MotionStyle::Reduced);
+        assert!(lively.rate < soft.rate && soft.rate < reduced.rate);
+        assert!(lively.hover_lift > soft.hover_lift && soft.hover_lift > reduced.hover_lift);
+        assert!(lively.glow > soft.glow && soft.glow > reduced.glow);
+        assert_eq!(reduced.glow, 0.0, "reduced motion has no travelling light");
+        assert!(reduced.damping > soft.damping && soft.damping > lively.damping);
     }
 }

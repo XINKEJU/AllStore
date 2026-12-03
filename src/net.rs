@@ -440,7 +440,12 @@ pub fn parse_content_range(v: &str) -> Option<(u64, u64)> {
     let body = v.strip_prefix("bytes ")?;
     let (span, total) = body.rsplit_once('/')?;
     let total: u64 = total.parse().ok()?;
-    let start = span.split('-').next()?.trim().parse::<u64>().ok()?;
+    let (start, end) = span.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
     Some((start, total))
 }
 
@@ -660,6 +665,24 @@ fn one_attempt(
                 continue;
             }
             bytes.extend_from_slice(&buf);
+        }
+        if partial {
+            let requested = carry
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("Range"))
+                .and_then(|(_, v)| v.trim().strip_prefix("bytes="))
+                .and_then(|v| v.strip_suffix('-'))
+                .and_then(|v| v.parse::<u64>().ok());
+            let valid = query_header(request, WINHTTP_QUERY_CONTENT_RANGE)
+                .and_then(|s| parse_content_range(&s))
+                .is_some_and(|(start, total)| {
+                    requested.is_none_or(|from| start == from)
+                        && content_length.is_some_and(|len| start.saturating_add(len) == total)
+                        && whole_total == Some(total)
+                });
+            if !valid {
+                return Err("服务器返回的续传范围无效，已停止本次下载".into());
+            }
         }
         Ok(OneResp {
             status,
@@ -1344,5 +1367,19 @@ mod tests {
             matches!(status, Some(200..=299)),
             "probe returned {status:?}"
         );
+    }
+
+    #[test]
+    fn content_range_must_be_well_formed_and_bounded() {
+        assert_eq!(parse_content_range("bytes 0-9/10"), Some((0, 10)));
+        for bad in [
+            "bytes 5-2/10",
+            "bytes 8-10/10",
+            "bytes 0-9/8",
+            "bytes */10",
+            "items 0-9/10",
+        ] {
+            assert_eq!(parse_content_range(bad), None, "must reject {bad}");
+        }
     }
 }

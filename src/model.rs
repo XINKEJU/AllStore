@@ -47,6 +47,11 @@ pub struct App {
     /// disk; a mismatch rejects the package before it can be launched.
     #[serde(default, alias = "sha256", alias = "sha256sum")]
     pub hash: Option<String>,
+    /// Who the feed says published this. Only used as a claim to check a
+    /// signature against: when a published digest has gone stale, the file is
+    /// accepted only if Windows reports the same signer (`signature::names_overlap`).
+    #[serde(default)]
+    pub publisher: Option<String>,
     /// The payload is a standalone tool, not an installer (Scoop's `bin`
     /// packages: `buf.exe`, `busybox.exe`). It is still downloaded and hash
     /// checked, but running it would just print help in a console that flashes
@@ -257,6 +262,7 @@ pub fn parse_apps(data: &serde_json::Value) -> Vec<App> {
             desc: None,
             category: None,
             hash: None,
+            publisher: None,
             portable: false,
         };
         if a.is_advert == Some(true) || a.name.trim().is_empty() {

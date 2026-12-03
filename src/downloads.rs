@@ -175,6 +175,16 @@ pub struct DlTask {
     /// A standalone tool rather than an installer (Scoop `bin` row). The file
     /// is the deliverable: nothing is launched when it finishes.
     pub portable: bool,
+    /// The vendor the feed named. Claims nothing on its own; it is what a
+    /// drifted digest's signature is checked against.
+    pub publisher: Option<String>,
+    /// Set when the source's digest turned out to be stale and the file was
+    /// accepted on its signature instead. Rendered as a small "why" line so
+    /// the row never looks as if the digest had matched.
+    pub note: Option<String>,
+    /// True from Pause until the old worker reports back. Resuming earlier
+    /// would clear the shared cancel flag and let two workers write one file.
+    pub stopping: bool,
 }
 
 impl DlTask {
@@ -491,8 +501,36 @@ impl AppState {
         }
         // Mark busy before launching: a second click while the UAC prompt is
         // still pending must not open a second installer.
+        let (name, path, expected, publisher) = (
+            t.name.clone(),
+            t.path.clone(),
+            t.hash.clone(),
+            t.publisher.clone(),
+        );
+        let checked = path
+            .as_deref()
+            .ok_or_else(|| "安装包路径已丢失".to_string())
+            .and_then(updates_ui::validate_package_file)
+            .and_then(|_| {
+                if let Some(want) = expected.as_deref() {
+                    updates_ui::verify_hash(
+                        path.as_deref().unwrap(),
+                        want,
+                        &name,
+                        publisher.as_deref(),
+                    )?;
+                }
+                Ok(())
+            });
+        if let Err(e) = checked {
+            t.state = DlState::Failed;
+            t.error = Some(e.clone());
+            t.installing = false;
+            self.status = e;
+            self.invalidate();
+            return;
+        }
         t.installing = true;
-        let (name, path) = (t.name.clone(), t.path.clone());
         let result = path
             .as_deref()
             .map(run_installer)
@@ -542,12 +580,14 @@ impl AppState {
     /// Reuse an existing task instead of downloading the same app twice.
     /// A Paused task is reused too, so re-clicking "获取" on a half-downloaded
     /// app resumes it instead of creating a duplicate.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_download(
         &mut self,
         name: &str,
         url: &str,
         logo: Option<String>,
         hash: Option<String>,
+        publisher: Option<String>,
         portable: bool,
     ) -> u64 {
         if let Some(t) = self.downloads.iter_mut().rev().find(|t| {
@@ -563,6 +603,9 @@ impl AppState {
                 t.hash = hash;
             }
             t.portable |= portable;
+            if t.publisher.is_none() {
+                t.publisher = publisher;
+            }
             return t.id;
         }
         self.next_dl_id += 1;
@@ -584,6 +627,9 @@ impl AppState {
             cancel: Arc::new(AtomicBool::new(false)),
             failover: false,
             portable,
+            publisher,
+            note: None,
+            stopping: false,
         });
         id
     }
@@ -636,7 +682,7 @@ impl AppState {
         // through to `pump()`, otherwise a freshly created task (which is born
         // Queued) would sit in the list forever waiting for someone to kick the
         // scheduler.
-        if t.state == DlState::Downloading {
+        if t.state == DlState::Downloading || t.stopping {
             return;
         }
         if let Err(e) = Self::disk_headroom_ok() {
@@ -700,16 +746,18 @@ impl AppState {
         };
         let resume_from = updates_ui::partial_bytes(&t.name, &t.url);
         t.state = DlState::Downloading;
+        t.stopping = false;
         t.done = resume_from;
         t.speed = 0.0;
         t.disk_speed = 0.0;
         t.error = None;
         t.cancel.store(false, Ordering::Relaxed);
-        let (name, url, hash, cancel) = (
+        let (name, url, hash, cancel, publisher) = (
             t.name.clone(),
             t.url.clone(),
             t.hash.clone(),
             t.cancel.clone(),
+            t.publisher.clone(),
         );
         let h = self.hwnd_usize();
         self.status = if resume_from > 0 {
@@ -723,6 +771,7 @@ impl AppState {
             // `gh:owner/repo`, `ms:PRODUCTID` and `choco:PACKAGE` are promises,
             // not addresses: the current asset only exists at download time, so
             // resolution runs here rather than during catalog building.
+            let part_key = url.clone();
             let mut url = url;
             let mut hash = hash;
             if url.starts_with("gh:") || url.starts_with("ms:") || url.starts_with("choco:") {
@@ -748,7 +797,8 @@ impl AppState {
                             &bytes,
                             &ext,
                             hash.as_deref(),
-                        );
+                        )
+                        .map(|path| crate::updates_ui::Delivered { path, note: None });
                         post(h, WM_APP_DL_DONE, Payload::DlDone { id, result });
                         return;
                     }
@@ -773,6 +823,8 @@ impl AppState {
                     Some(cancel.clone()),
                     already > 0,
                     hash.as_deref(),
+                    publisher.as_deref(),
+                    Some(&part_key),
                 );
                 // A content mismatch is deterministic: retrying downloads the
                 // same wrong bytes three times and floods a broken CDN.
@@ -819,6 +871,8 @@ impl AppState {
                 path: t.path.clone(),
                 error: t.error.clone(),
                 portable: t.portable,
+                publisher: t.publisher.clone(),
+                note: t.note.clone(),
             })
             .collect();
         persist::save(&snap);
@@ -884,6 +938,9 @@ impl AppState {
                 cancel: Arc::new(AtomicBool::new(false)),
                 failover: false,
                 portable: s.portable,
+                publisher: s.publisher,
+                note: s.note,
+                stopping: false,
             });
             restored += 1;
         }
@@ -902,6 +959,7 @@ impl AppState {
             let name = t.name.clone();
             t.cancel.store(true, Ordering::Relaxed);
             t.state = DlState::Paused;
+            t.stopping = true;
             t.speed = 0.0;
             t.disk_speed = 0.0;
             self.status = format!("已暂停 {}，进度已保存，可稍后继续", name);
@@ -1014,15 +1072,18 @@ impl AppState {
         }
     }
 
-    pub fn on_dl_done(&mut self, id: u64, result: Result<String, String>) {
+    pub fn on_dl_done(&mut self, id: u64, result: Result<updates_ui::Delivered, String>) {
         let Some(t) = self.downloads.iter_mut().find(|t| t.id == id) else {
             return;
         };
+        t.stopping = false;
         match result {
-            Ok(path) => {
+            Ok(done) => {
+                let path = done.path.clone();
                 t.state = DlState::Done;
                 t.path = Some(path.clone());
                 t.error = None;
+                t.note = done.note.clone();
                 t.done = t.total.max(t.done);
                 t.speed = 0.0;
                 t.disk_speed = 0.0;
@@ -1030,7 +1091,13 @@ impl AppState {
                 // is redundant. Remove it after the rename/copy succeeded.
                 let _ = std::fs::remove_file(updates_ui::part_path(&t.name, &t.url));
                 let short = path.rsplit(['\\', '/']).next().unwrap_or(&path);
-                self.status = format!("✓ {} 已下载到 Downloads（{}）", t.name, short);
+                self.status = match &done.note {
+                    Some(signer) => format!(
+                        "✓ {} 已下载（来源摘要已过期，已用 {} 的签名核验）",
+                        t.name, signer
+                    ),
+                    None => format!("✓ {} 已下载到 Downloads（{}）", t.name, short),
+                };
                 crate::toast::download_done(&t.name, short);
             }
             Err(e) => {
@@ -1062,6 +1129,10 @@ impl AppState {
                     std::thread::spawn(move || {
                         let found = net::search(&token, &name).ok().and_then(|list| {
                             list.into_iter()
+                                .filter(|a| {
+                                    crate::source::normalise(&a.name)
+                                        == crate::source::normalise(&name)
+                                })
                                 .find(|a| !a.download_url().is_empty())
                                 .map(|a| a.download_url())
                         });
@@ -1591,7 +1662,10 @@ impl AppState {
                     (s, p.sub)
                 }
                 DlState::Done => (
-                    format!("已完成  ·  {}", fmt_size(t.done.max(t.total))),
+                    match &t.note {
+                        Some(signer) => format!("已完成  ·  来源摘要过期，已核验 {} 签名", signer),
+                        None => format!("已完成  ·  {}", fmt_size(t.done.max(t.total))),
+                    },
                     p.accent,
                 ),
                 DlState::Failed => (
@@ -1889,6 +1963,9 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             failover: false,
             portable: false,
+            publisher: None,
+            note: None,
+            stopping: false,
         }
     }
 

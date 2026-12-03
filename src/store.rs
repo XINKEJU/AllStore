@@ -366,6 +366,7 @@ fn parse(item: &Value, category: &str) -> Option<App> {
         source: Some(NAME.into()),
         category: Some(category.to_string()),
         hash: None,
+        publisher: None,
         portable: false,
     })
 }

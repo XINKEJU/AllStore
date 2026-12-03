@@ -1,6 +1,6 @@
 [package]
 name = "allstore"
-version = "0.21.0"
+version = "0.21.1"
 edition = "2024"
 description = "AllStore — a pure, lightweight native Windows app store client"
 license = "MIT"
@@ -32,6 +32,10 @@ windows = { version = "0.62.2", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
     "UI_Notifications",

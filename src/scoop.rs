@@ -68,6 +68,7 @@ fn row(p: Parsed) -> App {
         source: Some(NAME.into()),
         category: Some(p.category.to_string()),
         hash: Some(p.hash),
+        publisher: None,
         portable: p.portable,
     }
 }

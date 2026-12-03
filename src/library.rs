@@ -423,7 +423,7 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, i: usize) {
             let Some((url, latest, hash)) = row.update.clone() else {
                 return;
             };
-            let id = st.new_download(&row.name, &url, None, hash, false);
+            let id = st.new_download(&row.name, &url, None, hash, None, false);
             st.start_task(id);
             st.status = format!("开始下载 {} {} 的安装包…", row.name, latest);
         }

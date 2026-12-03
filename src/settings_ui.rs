@@ -15,9 +15,9 @@ use windows::Win32::UI::Shell::{
 
 use crate::app::{
     AppState, BTN_H, GAP, HIT_SET_ADD, HIT_SET_BACKGROUND, HIT_SET_CONCURRENCY, HIT_SET_DIR,
-    HIT_SET_DIR_RESET, HIT_SET_FIELD, HIT_SET_MOTION, HIT_SET_REMOVE, HIT_SET_SELF_CHECK,
-    HIT_SET_SELF_GET, HIT_SET_THEME, HIT_SET_TOGGLE, NAV_W, PAD, STATUS_H, TOP_H,
-    WM_APP_SELFUPDATE, draw_button, in_rect, post,
+    HIT_SET_DIR_RESET, HIT_SET_FIELD, HIT_SET_MOTION, HIT_SET_QUIET, HIT_SET_REMOVE,
+    HIT_SET_SELF_CHECK, HIT_SET_SELF_GET, HIT_SET_THEME, HIT_SET_TOGGLE, NAV_W, PAD, STATUS_H,
+    TOP_H, WM_APP_SELFUPDATE, draw_button, in_rect, post,
 };
 use crate::downloads;
 use crate::gfx;
@@ -60,8 +60,11 @@ const MOTION_LABELS: [&str; 3] = ["绚丽", "柔和", "减少"];
 const MOTION_W: [f32; 3] = [64.0, 64.0, 64.0];
 const MOTION_STYLES: [MotionStyle; 3] =
     [MotionStyle::Lively, MotionStyle::Soft, MotionStyle::Reduced];
-const BACKGROUND_LABELS: [&str; 2] = ["每 6 小时", "关闭"];
-const BACKGROUND_W: [f32; 2] = [78.0, 64.0];
+const BACKGROUND_LABELS: [&str; 4] = ["6 小时", "12 小时", "24 小时", "关闭"];
+const BACKGROUND_W: [f32; 4] = [64.0, 72.0, 72.0, 64.0];
+const BACKGROUND_HOURS: [u8; 3] = [6, 12, 24];
+const QUIET_LABELS: [&str; 2] = ["开启", "关闭"];
+const QUIET_W: [f32; 2] = [64.0, 64.0];
 const _: () = assert!(MOTION_LABELS.len() == MOTION_W.len());
 // A theme chip without a label used to index past the end of the label array.
 const _: () = assert!(THEME_LABELS.len() == THEME_W.len());
@@ -84,6 +87,7 @@ struct Layout {
     theme_chips: Vec<D2D_RECT_F>,
     motion_chips: Vec<D2D_RECT_F>,
     background_chips: Vec<D2D_RECT_F>,
+    quiet_chips: Vec<D2D_RECT_F>,
     about_card: D2D_RECT_F,
     about_check: D2D_RECT_F,
     about_get: D2D_RECT_F,
@@ -175,7 +179,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
 
     let dir_header_y = y;
     y += HEADER_H;
-    let dir_card = gfx::rect(x0, y, x1, y + CARD_PAD * 2.0 + ROW * 5.0);
+    let dir_card = gfx::rect(x0, y, x1, y + CARD_PAD * 2.0 + ROW * 6.0);
     let dir_row = gfx::rect(
         x0,
         dir_card.top + CARD_PAD,
@@ -198,6 +202,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
     let theme_row = gfx::rect(x0, conc_row.bottom, x1, conc_row.bottom + ROW);
     let motion_row = gfx::rect(x0, theme_row.bottom, x1, theme_row.bottom + ROW);
     let background_row = gfx::rect(x0, motion_row.bottom, x1, motion_row.bottom + ROW);
+    let quiet_row = gfx::rect(x0, background_row.bottom, x1, background_row.bottom + ROW);
     let chip_y = conc_row.top + (ROW - 30.0) * 0.5;
     // One control column for every two-column row, including the chip rows.
     let control_left = |base: &D2D_RECT_F| base.left + INSET + LABEL_W + COL_GAP;
@@ -240,6 +245,15 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
             r
         })
         .collect();
+    let mut chip_x = control_left(&quiet_row);
+    let quiet_chips: Vec<D2D_RECT_F> = QUIET_W
+        .iter()
+        .map(|w| {
+            let r = chip(chip_x, chip_y.max(quiet_row.top + 12.0), *w);
+            chip_x = r.right + 8.0;
+            r
+        })
+        .collect();
 
     let about_header_y = dir_card.bottom + SECTION_GAP;
     y = about_header_y + HEADER_H;
@@ -275,6 +289,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
         theme_chips,
         motion_chips,
         background_chips,
+        quiet_chips,
         about_card,
         about_check,
         about_get,
@@ -346,6 +361,11 @@ pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> 
             return Some((HIT_SET_BACKGROUND, i));
         }
     }
+    for (i, r) in l.quiet_chips.iter().enumerate() {
+        if in_rect(x, y, *r) {
+            return Some((HIT_SET_QUIET, i));
+        }
+    }
     if in_rect(x, y, l.about_check) {
         return Some((HIT_SET_SELF_CHECK, 0));
     }
@@ -353,6 +373,31 @@ pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> 
         return Some((HIT_SET_SELF_GET, 0));
     }
     None
+}
+
+/// Every widget id this page answers to. `hit_targets` may only return these,
+/// and `app::hit` uses the same list to decide that a click belongs to the page
+/// instead of falling through to the shared handlers. They used to be a
+/// contiguous id range, which silently orphaned every id added after it — the
+/// motion and background chips were drawn, hovered, and then dropped.
+pub(crate) const WIDGET_KINDS: [u8; 13] = [
+    HIT_SET_TOGGLE,
+    HIT_SET_FIELD,
+    HIT_SET_ADD,
+    HIT_SET_REMOVE,
+    HIT_SET_DIR,
+    HIT_SET_DIR_RESET,
+    HIT_SET_CONCURRENCY,
+    HIT_SET_THEME,
+    HIT_SET_MOTION,
+    HIT_SET_BACKGROUND,
+    HIT_SET_QUIET,
+    HIT_SET_SELF_CHECK,
+    HIT_SET_SELF_GET,
+];
+
+pub(crate) fn owns(kind: u8) -> bool {
+    WIDGET_KINDS.contains(&kind)
 }
 
 fn enabled(st: &AppState, name: &str) -> bool {
@@ -487,21 +532,44 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             st.invalidate();
         }
         HIT_SET_BACKGROUND => {
-            let on = idx == 0;
-            if st.settings.background_check == on {
+            // idx 0–2 pick an interval and turn the task on; idx 3 turns it off
+            // without forgetting the interval the user chose.
+            let (on, hours) = match BACKGROUND_HOURS.get(idx) {
+                Some(h) => (true, *h),
+                None => (false, st.settings.background_hours()),
+            };
+            if st.settings.background_check == on && st.settings.background_hours() == hours {
                 return;
             }
             st.settings.background_check = on;
+            st.settings.background_interval = hours;
             persist(st);
             let installed =
                 std::env::current_exe().is_ok_and(|exe| crate::background::is_installed(&exe));
             st.status = match (on, installed) {
-                (true, true) => "后台检查已开启  ·  每 6 小时静默检查一次",
-                (true, false) => "便携版不注册计划任务  ·  红点只在打开时更新",
-                (false, _) => "后台检查已关闭  ·  红点只在打开时更新",
+                (true, true) => {
+                    format!("后台检查已开启  ·  每 {hours} 小时静默检查一次，联网后也会补查")
+                }
+                (true, false) => "便携版不注册计划任务  ·  红点只在打开时更新".to_string(),
+                (false, _) => "后台检查已关闭  ·  红点只在打开时更新".to_string(),
+            };
+            let settings = st.settings.clone();
+            std::thread::spawn(move || crate::background::sync(&settings));
+            st.invalidate();
+        }
+        HIT_SET_QUIET => {
+            let on = idx == 0;
+            if st.settings.quiet_hours == on {
+                return;
+            }
+            st.settings.quiet_hours = on;
+            persist(st);
+            st.status = if on {
+                "夜间免打扰已开启  ·  23:00–07:00 不检查、不弹通知"
+            } else {
+                "夜间免打扰已关闭  ·  深夜也会静默检查"
             }
             .to_string();
-            std::thread::spawn(move || crate::background::sync(on));
             st.invalidate();
         }
         HIT_SET_THEME => {
@@ -979,6 +1047,7 @@ impl AppState {
         }
 
         let background_row = gfx::rect(x0, motion_row.bottom, l.x1, motion_row.bottom + ROW);
+        let quiet_row = gfx::rect(x0, background_row.bottom, l.x1, background_row.bottom + ROW);
         self.gfx.line(
             background_row.left,
             background_row.top,
@@ -1000,10 +1069,9 @@ impl AppState {
             p.text,
         );
         for (i, (r, label)) in l.background_chips.iter().zip(BACKGROUND_LABELS).enumerate() {
-            let on = if i == 0 {
-                self.settings.background_check
-            } else {
-                !self.settings.background_check
+            let on = match BACKGROUND_HOURS.get(i) {
+                Some(h) => self.settings.background_check && self.settings.background_hours() == *h,
+                None => !self.settings.background_check,
             };
             let hot = self.hover == Some((HIT_SET_BACKGROUND, i));
             self.gfx.round(
@@ -1024,21 +1092,90 @@ impl AppState {
         // exists but cannot honestly promise a background check.
         let installed =
             std::env::current_exe().is_ok_and(|exe| crate::background::is_installed(&exe));
-        let hint = if !installed {
-            "便携版不注册计划任务，红点只在打开时更新"
-        } else if self.settings.background_check {
-            "计划任务每 6 小时检查一次，不打开软件也会更新红点"
+        let hours = self.settings.background_hours();
+        let last = if self.update_checked_at == 0 {
+            "尚未检查过".to_string()
         } else {
-            "只在打开软件时检查"
+            format!(
+                "上次检查 {}",
+                crate::catcache::age_text(self.update_checked_at)
+            )
+        };
+        let hint = if !installed {
+            "便携版不注册计划任务，红点只在打开时更新".to_string()
+        } else if self.settings.background_check {
+            format!("每 {hours} 小时静默检查 · 联网后立即补查 · {last}")
+        } else {
+            "只在打开软件时检查".to_string()
         };
         if let Some(last) = l.background_chips.last() {
             self.gfx.text(
-                hint,
+                &hint,
                 gfx::rect(
                     last.right + 16.0,
                     background_row.top,
                     l.x1 - INSET,
                     background_row.bottom,
+                ),
+                11,
+                false,
+                p.sub,
+            );
+        }
+
+        self.gfx.line(
+            quiet_row.left,
+            quiet_row.top,
+            quiet_row.right,
+            quiet_row.top,
+            p.border,
+            0.6,
+        );
+        self.gfx.text(
+            "夜间免打扰",
+            gfx::rect(
+                quiet_row.left + INSET,
+                quiet_row.top,
+                quiet_row.left + INSET + LABEL_W,
+                quiet_row.bottom,
+            ),
+            12,
+            true,
+            p.text,
+        );
+        for (i, (r, label)) in l.quiet_chips.iter().zip(QUIET_LABELS).enumerate() {
+            let on = if i == 0 {
+                self.settings.quiet_hours
+            } else {
+                !self.settings.quiet_hours
+            };
+            let hot = self.hover == Some((HIT_SET_QUIET, i));
+            self.gfx.round(
+                *r,
+                9.0,
+                if on {
+                    p.accent
+                } else if hot {
+                    p.hover
+                } else {
+                    p.subtle
+                },
+            );
+            self.gfx
+                .center_text(label, *r, 11, on, if on { p.on_accent } else { p.text });
+        }
+        if let Some(last) = l.quiet_chips.last() {
+            self.gfx.text(
+                if self.settings.quiet_hours {
+                    "23:00–07:00 不检查，也不弹通知"
+                } else {
+                    "深夜也会静默检查，红点可能在你睡觉时长出来"
+                },
+                gfx::rect(
+                    last.right + 16.0,
+                    quiet_row.top,
+                    l.x1 - INSET,
+                    quiet_row.bottom,
                 ),
                 11,
                 false,
@@ -1280,5 +1417,44 @@ mod tests {
         ] {
             assert!((top - other - 120.0).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn every_drawn_chip_is_owned_by_the_page() {
+        // Regression: `app::hit` used to accept a contiguous id range, so the
+        // motion and background chips painted and hovered but a click fell
+        // through to the global handlers and did nothing. Every chip must map
+        // to an id the page claims.
+        for kind in [
+            HIT_SET_CONCURRENCY,
+            HIT_SET_THEME,
+            HIT_SET_MOTION,
+            HIT_SET_BACKGROUND,
+            HIT_SET_QUIET,
+        ] {
+            assert!(owns(kind), "chip id {kind} is not claimed by the page");
+        }
+        assert_eq!(
+            WIDGET_KINDS.len(),
+            WIDGET_KINDS
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            "duplicate widget id"
+        );
+    }
+
+    #[test]
+    fn background_and_quiet_rows_end_inside_the_card() {
+        let l = layout_at(W, 0.0, 0);
+        assert_eq!(l.background_chips.len(), BACKGROUND_LABELS.len());
+        assert_eq!(l.quiet_chips.len(), QUIET_LABELS.len());
+        for r in l.background_chips.iter().chain(l.quiet_chips.iter()) {
+            assert!(r.right <= l.dir_card.right - INSET);
+            assert!(r.bottom <= l.dir_card.bottom);
+        }
+        assert!(l.quiet_chips[0].top > l.background_chips[0].bottom);
+        // The about card has to start below the new row, not overlap it.
+        assert!(l.about_card.top > l.quiet_chips[0].bottom);
     }
 }

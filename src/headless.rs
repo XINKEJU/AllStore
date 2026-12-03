@@ -2,21 +2,40 @@
 //!
 //! Same check the Updates page runs, minus the window: refresh the cache, move
 //! the shortcut/taskbar badges, and toast only when a *new* update row appeared.
-//! The task fires every six hours, so the toast must not repeat the same list
-//! forever — a user who ignores one update should not be told again at noon.
+//! The task also fires when Windows reports a new network connection, so the
+//! pass has to decide quickly whether it is worth starting at all: an offline
+//! laptop should cost nothing, and 23:00–07:00 is quiet time unless the user
+//! asks for a check by hand (`--force`).
 
 use std::collections::HashSet;
 
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use windows::core::w;
 
+/// Quiet window, local time. 23:00–06:59 inclusive of the start hour; the task
+/// itself can still fire, it just exits in a few milliseconds.
+const QUIET_FROM: u16 = 23;
+const QUIET_UNTIL: u16 = 7;
+
 /// Returns a process exit code. `schtasks` records the last one, which makes a
 /// failing check visible in Task Scheduler instead of silently doing nothing.
-pub fn run_update_check() -> i32 {
+pub fn run_update_check(force: bool) -> i32 {
     if gui_open() {
         // The open window owns the badge and the cache; a second writer would
         // race it for both.
         crate::net::log("UPDATE skip: window is open");
+        return 0;
+    }
+    let settings = crate::source::load_settings();
+    if !force && settings.quiet_hours && quiet_now() {
+        crate::net::log("UPDATE skip: quiet hours");
+        return 0;
+    }
+    if !crate::net::online() {
+        // Cheaper and quieter than waiting out a DHCP-less link: no socket, no
+        // toast, badge stays as it was.
+        crate::net::log("UPDATE skip: no network");
         return 0;
     }
     crate::toast::init();
@@ -79,6 +98,30 @@ pub fn run_update_check() -> i32 {
     0
 }
 
+/// Local hour, 0–23. `GetLocalTime` follows the same DST rules as the clock in
+/// the corner of the screen, which is the one the quiet window promises.
+fn quiet_now() -> bool {
+    let now = unsafe { GetLocalTime() };
+    is_quiet_hour(now.wHour)
+}
+
+fn is_quiet_hour(hour: u16) -> bool {
+    !(QUIET_UNTIL..QUIET_FROM).contains(&hour)
+}
+
 fn gui_open() -> bool {
     unsafe { matches!(FindWindowW(w!("AllStoreWindow"), None), Ok(h) if !h.is_invalid()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_window_is_the_night_shift() {
+        assert!(is_quiet_hour(23) && is_quiet_hour(0) && is_quiet_hour(3));
+        assert!(is_quiet_hour(6), "06:59 has to stay quiet");
+        assert!(!is_quiet_hour(7), "07:00 has to be awake");
+        assert!(!(is_quiet_hour(12) || is_quiet_hour(22)));
+    }
 }

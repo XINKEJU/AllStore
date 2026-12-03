@@ -74,6 +74,9 @@ pub(crate) const CATALOG_MAX_AGE: u64 = 6 * 3600;
 /// Minimum gap between automatic catalog checks, so an offline machine does
 /// not retry on every timer tick.
 const CHECK_RETRY_AFTER: Duration = Duration::from_secs(600);
+/// Connectivity is sampled on a slow clock: `InternetGetConnectedState` reads
+/// the network-list cache, but there is no reason to ask thirty times a second.
+const NET_PROBE_EVERY: Duration = Duration::from_secs(3);
 
 /// A single eased scalar. Values chase their target exponentially, which is
 /// what makes hover, the navigation pill and the page slide feel continuous
@@ -425,6 +428,8 @@ pub const HIT_RETRY_CATALOG: u8 = 46;
 pub const HIT_SET_MOTION: u8 = 48;
 /// Silent-check switch on the settings page: on = keep a scheduled task.
 pub const HIT_SET_BACKGROUND: u8 = 49;
+/// Quiet-hours chip (23:00–07:00) on the settings page.
+pub const HIT_SET_QUIET: u8 = 50;
 /// The thin scroll indicator is a real control: click the track to jump,
 /// drag the thumb to scroll continuously.
 pub const HIT_SCROLL_BAR: u8 = 47;
@@ -1059,6 +1064,10 @@ pub struct AppState {
     /// One-line status for the "关于" card.
     pub self_update_note: String,
     pub checking_update: bool,
+    /// Last connectivity sample. Drives the "network back" nudge and keeps the
+    /// stale-catalog watchdog from retrying into a dead link.
+    pub(crate) online: bool,
+    pub(crate) last_net_probe: Instant,
 }
 
 // ---------------------------------------------------------------------------
@@ -1247,6 +1256,8 @@ impl AppState {
             self_update: None,
             self_update_note: String::new(),
             checking_update: false,
+            online: crate::net::online(),
+            last_net_probe: Instant::now(),
         };
         downloads::set_max_concurrent(state.settings.concurrency());
         // Restore where the user left the list: source chip, active tab and
@@ -4845,6 +4856,14 @@ impl AppState {
 
     fn hit(&mut self, x: f32, y: f32) {
         let target = self.hit_test(x, y);
+        // Same escape hatch as `ALLSTORE_SCROLL_TRACE`: a misbehaving hit-test
+        // is otherwise invisible, since the click simply does nothing.
+        if std::env::var_os("ALLSTORE_HIT_TRACE").is_some() {
+            crate::net::log(&format!(
+                "HIT {:.0},{:.0} w={} h={} scale={} scroll={} -> {target:?}",
+                x, y, self.width, self.height, self.gfx.scale, self.scroll
+            ));
+        }
         if target == Some((HIT_SCROLL_BAR, 0)) {
             let w = self.width as f32;
             let h = self.height as f32;
@@ -4887,7 +4906,7 @@ impl AppState {
                     self.invalidate();
                     return;
                 }
-                Some((kind, i)) if (HIT_SET_TOGGLE..=HIT_SET_SELF_GET).contains(&kind) => {
+                Some((kind, i)) if settings_ui::owns(kind) => {
                     self.focus_search = false;
                     self.blur_search();
                     self.field = None;
@@ -5709,6 +5728,22 @@ impl AppState {
 
     fn housekeeping(&mut self) {
         self.sync_badge();
+        if self.last_net_probe.elapsed() >= NET_PROBE_EVERY {
+            self.last_net_probe = Instant::now();
+            let now_online = crate::net::online();
+            if now_online != self.online {
+                self.online = now_online;
+                // Wi-Fi coming back is exactly the moment a stale list is
+                // worth refreshing, and the moment the user expects it to be.
+                if now_online {
+                    self.status = "网络已恢复  ·  正在检查更新…".into();
+                    self.start_update_check_quiet();
+                } else {
+                    self.status = "网络已断开  ·  继续显示上次缓存的目录".into();
+                }
+                self.invalidate();
+            }
+        }
         if self
             .followup_scans
             .front()
@@ -5723,6 +5758,7 @@ impl AppState {
         let stale = self.update_checked_at == 0
             || update::now().saturating_sub(self.update_checked_at) > CATALOG_MAX_AGE;
         if stale
+            && self.online
             && !self.update_checking
             && !self.token.is_empty()
             && self.last_check_attempt.elapsed() >= CHECK_RETRY_AFTER

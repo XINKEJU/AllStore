@@ -140,10 +140,23 @@ pub struct Settings {
     /// copies never register it (their path can move).
     #[serde(default = "default_true")]
     pub background_check: bool,
+    /// Hours between background checks when the task is on: 6, 12 or 24.
+    /// Clamped on use so a hand-edited file cannot ask for a task every
+    /// minute; the interval is baked into the scheduled task, not the binary.
+    #[serde(default = "default_interval")]
+    pub background_interval: u8,
+    /// Keep 23:00–07:00 quiet: no check, no toast, no wakeup. An update found
+    /// at 06:55 can wait until the morning.
+    #[serde(default = "default_true")]
+    pub quiet_hours: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_interval() -> u8 {
+    6
 }
 
 impl Default for Settings {
@@ -156,11 +169,22 @@ impl Default for Settings {
             download_dir: String::new(),
             max_concurrent: 0,
             background_check: true,
+            background_interval: default_interval(),
+            quiet_hours: true,
         }
     }
 }
 
 impl Settings {
+    /// Background interval actually used: one of the three offered, never zero.
+    pub fn background_hours(&self) -> u8 {
+        match self.background_interval {
+            12 => 12,
+            24 => 24,
+            _ => 6,
+        }
+    }
+
     /// Concurrency actually used by the download queue. Kept inside what the
     /// UI offers so a hand-edited file cannot open a hundred sockets.
     pub fn concurrency(&self) -> usize {

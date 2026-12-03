@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
 use windows::Win32::Networking::WinHttp::*;
+use windows::Win32::Networking::WinInet::InternetGetConnectedState;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 use crate::model::{self, App, BASE, CH, ClassGroup, Detail};
@@ -45,6 +46,16 @@ fn wide(s: &str) -> Vec<u16> {
     // WinHttpAddRequestHeaders takes an explicit character count, so the
     // buffer must NOT contain a trailing NUL.
     s.encode_utf16().collect()
+}
+
+/// True when Windows reports a usable connection. `InternetGetConnectedState`
+/// answers from the network-list cache without opening a socket, which makes
+/// it cheap enough to sample on a timer. A captive portal or a link that is up
+/// but cannot route still returns true, so this gates *whether to try* — it
+/// never turns a failure into a false "offline" claim.
+pub fn online() -> bool {
+    let mut flags = windows::Win32::Networking::WinInet::INTERNET_CONNECTION(0);
+    unsafe { InternetGetConnectedState(&mut flags, Some(0)).is_ok() }
 }
 
 fn hs(s: &str) -> HSTRING {

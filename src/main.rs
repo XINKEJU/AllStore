@@ -140,7 +140,10 @@ fn main() {
     // The scheduled task's entry point. Must run before the single-instance
     // guard: when the window is already open this pass simply exits.
     if std::env::args_os().any(|a| a == "--check-updates") {
-        std::process::exit(headless::run_update_check());
+        // `--force` skips the quiet-hours gate; nothing schedules it today,
+        // but a user running the command by hand should always get a check.
+        let force = std::env::args_os().any(|a| a == "--force");
+        std::process::exit(headless::run_update_check(force));
     }
     unsafe {
         // Prefer per-monitor DPI v2 so a window dragged between monitors keeps
@@ -265,8 +268,8 @@ fn main() {
         // Keep the scheduled task in sync with the preference. Off the UI thread:
         // `schtasks` is a process spawn, and a locked-down machine that refuses
         // it must not delay the first frame.
-        let background_check = state.settings.background_check;
-        std::thread::spawn(move || background::sync(background_check));
+        let settings = state.settings.clone();
+        std::thread::spawn(move || background::sync(&settings));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
         let _ = ShowWindow(

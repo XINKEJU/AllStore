@@ -338,7 +338,7 @@ const SCROLL_MAX_SLOPE: f32 = 1000.0;
 
 /// The header logo is the real app icon, compiled into the binary (16 KB) so
 /// the window never depends on a file next to the exe.
-const BRAND_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+pub(crate) const BRAND_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 /// Cache key for that bitmap; kept out of the store-icon LRU by re-inserting
 /// on demand after a device reset.
 const BRAND_LOGO: &str = "brand:logo";
@@ -423,6 +423,8 @@ pub const HIT_SET_GEAR: u8 = 45;
 pub const HIT_RETRY_CATALOG: u8 = 46;
 /// Motion intensity chip on the settings page.
 pub const HIT_SET_MOTION: u8 = 48;
+/// Silent-check switch on the settings page: on = keep a scheduled task.
+pub const HIT_SET_BACKGROUND: u8 = 49;
 /// The thin scroll indicator is a real control: click the track to jump,
 /// drag the thumb to scroll continuously.
 pub const HIT_SCROLL_BAR: u8 = 47;

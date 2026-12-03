@@ -222,14 +222,21 @@ unsafe fn scale_to(
 /// The taskbar draws overlays on top of the icon at roughly 16 px, so the
 /// shortcut's own 16 px frame (0.20-radius disc, tuned to sit inside the icon)
 /// loses its centre to antialiasing and reads as a pink smudge. This one is a
-/// single bold disc that fills the canvas instead.
-fn overlay_resource() -> Vec<u8> {
+/// single bold disc, but it has to stay a *badge*: a disc that filled the
+/// canvas covered three quarters of the taskbar icon and read as a red blob.
+fn overlay_frame() -> Vec<u8> {
     const SIZE: u32 = 16;
     let mut px = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let c = SIZE as f32 / 2.0;
-    disc(&mut px, SIZE, c, c, 7.4, [255.0, 255.0, 255.0]);
-    disc(&mut px, SIZE, c, c, 6.0, RED);
-    dib_resource(SIZE, &px)
+    // Anchored to the bottom-right the way a shell badge sits, with the white
+    // rim kept thin enough to disappear at 100 % scaling.
+    let c = 11.0;
+    disc(&mut px, SIZE, c, c, 3.7, [255.0, 255.0, 255.0]);
+    disc(&mut px, SIZE, c, c, 3.0, RED);
+    px
+}
+
+fn overlay_resource() -> Vec<u8> {
+    dib_resource(16, &overlay_frame())
 }
 
 /// "4", "17", or "99+" — a three-glyph string never fits a dot.
@@ -242,24 +249,35 @@ fn label(count: u32) -> String {
 }
 
 /// Centre and radius of the badge disc, in pixels from the top-left.
+///
+/// The disc used to take 26 % of a large frame and 20 % of a small one, which
+/// at 256 px is a 66 px circle and reads as a sticker rather than a badge. A
+/// shell badge is a corner mark: 18 % / 13 % keeps the same geometry at every
+/// size without swallowing the artwork.
 fn disc_geometry(size: u32) -> (f32, f32, f32) {
     let s = size as f32;
     let r = if size >= DIGITS_FROM {
-        s * 0.26
+        s * 0.18
     } else {
-        s * 0.20
+        s * 0.13
     };
-    let ring = (s * 0.035).max(1.0);
+    let ring = ring_of(size);
     // 4 % of the icon on each edge keeps the ring inside the canvas.
     let margin = s * 0.04;
     let c = s - margin - r - ring * 0.5;
     (c, c, r)
 }
 
+/// White rim around the red disc. Thin, but never below one pixel or the disc
+/// loses its edge on a dark taskbar.
+fn ring_of(size: u32) -> f32 {
+    (size as f32 * 0.028).max(1.0)
+}
+
 /// Paint the badge into a straight-alpha BGRA buffer.
 fn paint(px: &mut [u8], size: u32, count: u32, digits: Option<&[u8]>) {
     let big = size >= DIGITS_FROM;
-    let ring = (size as f32 * 0.035).max(1.0);
+    let ring = ring_of(size);
     let (cx, cy, r) = disc_geometry(size);
 
     disc(px, size, cx, cy, r + ring, [255.0, 255.0, 255.0]);
@@ -346,14 +364,18 @@ unsafe fn text_mask(text: &str, size: u32, cx: f32, cy: f32, disc_r: f32) -> Opt
     FillRect(dc, &full, bg);
     let _ = DeleteObject(bg.into());
 
-    // Two digits need a smaller face to stay inside the disc.
-    let height_ratio = match text.chars().count() {
-        1 => 0.62,
-        2 => 0.52,
-        _ => 0.42,
-    };
+    // Two digits need a smaller face to stay inside the disc. Size the face
+    // from the disc radius, not the canvas: the disc can shrink independently
+    // (0.20 of the frame now), and a face keyed off `size` pokes out of it.
+    let em = disc_r
+        * 2.0
+        * match text.chars().count() {
+            1 => 0.82,
+            2 => 0.70,
+            _ => 0.56,
+        };
     let font = CreateFontW(
-        -((size as f32 * height_ratio * 0.72).round() as i32).max(6),
+        -(em.round() as i32).max(6),
         0,
         0,
         0,

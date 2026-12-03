@@ -4,6 +4,7 @@
 //! Single executable, one process, no runtime, no browser, no telemetry.
 
 mod app;
+mod background;
 mod badge;
 mod catcache;
 mod choco;
@@ -13,6 +14,7 @@ mod downloads;
 mod fileicons;
 mod gfx;
 mod hash;
+mod headless;
 mod iconcache;
 mod inflate;
 mod installed;
@@ -135,6 +137,11 @@ fn migrate_legacy_data() {
 
 fn main() {
     migrate_legacy_data();
+    // The scheduled task's entry point. Must run before the single-instance
+    // guard: when the window is already open this pass simply exits.
+    if std::env::args_os().any(|a| a == "--check-updates") {
+        std::process::exit(headless::run_update_check());
+    }
     unsafe {
         // Prefer per-monitor DPI v2 so a window dragged between monitors keeps
         // crisp text; fall back to the legacy system-DPI API on older Windows.
@@ -255,6 +262,11 @@ fn main() {
             }
         };
         let state = Box::new(app::AppState::new(hwnd, graphics, cw, ch));
+        // Keep the scheduled task in sync with the preference. Off the UI thread:
+        // `schtasks` is a process spawn, and a locked-down machine that refuses
+        // it must not delay the first frame.
+        let background_check = state.settings.background_check;
+        std::thread::spawn(move || background::sync(background_check));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
         let _ = ShowWindow(

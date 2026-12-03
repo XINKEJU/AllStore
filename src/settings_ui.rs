@@ -14,10 +14,10 @@ use windows::Win32::UI::Shell::{
 };
 
 use crate::app::{
-    AppState, BTN_H, GAP, HIT_SET_ADD, HIT_SET_CONCURRENCY, HIT_SET_DIR, HIT_SET_DIR_RESET,
-    HIT_SET_FIELD, HIT_SET_MOTION, HIT_SET_REMOVE, HIT_SET_SELF_CHECK, HIT_SET_SELF_GET,
-    HIT_SET_THEME, HIT_SET_TOGGLE, NAV_W, PAD, STATUS_H, TOP_H, WM_APP_SELFUPDATE, draw_button,
-    in_rect, post,
+    AppState, BTN_H, GAP, HIT_SET_ADD, HIT_SET_BACKGROUND, HIT_SET_CONCURRENCY, HIT_SET_DIR,
+    HIT_SET_DIR_RESET, HIT_SET_FIELD, HIT_SET_MOTION, HIT_SET_REMOVE, HIT_SET_SELF_CHECK,
+    HIT_SET_SELF_GET, HIT_SET_THEME, HIT_SET_TOGGLE, NAV_W, PAD, STATUS_H, TOP_H,
+    WM_APP_SELFUPDATE, draw_button, in_rect, post,
 };
 use crate::downloads;
 use crate::gfx;
@@ -60,6 +60,8 @@ const MOTION_LABELS: [&str; 3] = ["绚丽", "柔和", "减少"];
 const MOTION_W: [f32; 3] = [64.0, 64.0, 64.0];
 const MOTION_STYLES: [MotionStyle; 3] =
     [MotionStyle::Lively, MotionStyle::Soft, MotionStyle::Reduced];
+const BACKGROUND_LABELS: [&str; 2] = ["每 6 小时", "关闭"];
+const BACKGROUND_W: [f32; 2] = [78.0, 64.0];
 const _: () = assert!(MOTION_LABELS.len() == MOTION_W.len());
 // A theme chip without a label used to index past the end of the label array.
 const _: () = assert!(THEME_LABELS.len() == THEME_W.len());
@@ -81,6 +83,7 @@ struct Layout {
     conc_chips: Vec<D2D_RECT_F>,
     theme_chips: Vec<D2D_RECT_F>,
     motion_chips: Vec<D2D_RECT_F>,
+    background_chips: Vec<D2D_RECT_F>,
     about_card: D2D_RECT_F,
     about_check: D2D_RECT_F,
     about_get: D2D_RECT_F,
@@ -172,7 +175,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
 
     let dir_header_y = y;
     y += HEADER_H;
-    let dir_card = gfx::rect(x0, y, x1, y + CARD_PAD * 2.0 + ROW * 4.0);
+    let dir_card = gfx::rect(x0, y, x1, y + CARD_PAD * 2.0 + ROW * 5.0);
     let dir_row = gfx::rect(
         x0,
         dir_card.top + CARD_PAD,
@@ -194,6 +197,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
     let conc_row = gfx::rect(x0, dir_row.bottom, x1, dir_row.bottom + ROW);
     let theme_row = gfx::rect(x0, conc_row.bottom, x1, conc_row.bottom + ROW);
     let motion_row = gfx::rect(x0, theme_row.bottom, x1, theme_row.bottom + ROW);
+    let background_row = gfx::rect(x0, motion_row.bottom, x1, motion_row.bottom + ROW);
     let chip_y = conc_row.top + (ROW - 30.0) * 0.5;
     // One control column for every two-column row, including the chip rows.
     let control_left = |base: &D2D_RECT_F| base.left + INSET + LABEL_W + COL_GAP;
@@ -223,6 +227,15 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
         .iter()
         .map(|w| {
             let r = chip(chip_x, chip_y.max(motion_row.top + 12.0), *w);
+            chip_x = r.right + 8.0;
+            r
+        })
+        .collect();
+    let mut chip_x = control_left(&background_row);
+    let background_chips: Vec<D2D_RECT_F> = BACKGROUND_W
+        .iter()
+        .map(|w| {
+            let r = chip(chip_x, chip_y.max(background_row.top + 12.0), *w);
             chip_x = r.right + 8.0;
             r
         })
@@ -261,6 +274,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
         conc_chips,
         theme_chips,
         motion_chips,
+        background_chips,
         about_card,
         about_check,
         about_get,
@@ -325,6 +339,11 @@ pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> 
     for (i, r) in l.motion_chips.iter().enumerate() {
         if in_rect(x, y, *r) {
             return Some((HIT_SET_MOTION, i));
+        }
+    }
+    for (i, r) in l.background_chips.iter().enumerate() {
+        if in_rect(x, y, *r) {
+            return Some((HIT_SET_BACKGROUND, i));
         }
     }
     if in_rect(x, y, l.about_check) {
@@ -467,9 +486,26 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             .to_string();
             st.invalidate();
         }
+        HIT_SET_BACKGROUND => {
+            let on = idx == 0;
+            if st.settings.background_check == on {
+                return;
+            }
+            st.settings.background_check = on;
+            persist(st);
+            let installed =
+                std::env::current_exe().is_ok_and(|exe| crate::background::is_installed(&exe));
+            st.status = match (on, installed) {
+                (true, true) => "后台检查已开启  ·  每 6 小时静默检查一次",
+                (true, false) => "便携版不注册计划任务  ·  红点只在打开时更新",
+                (false, _) => "后台检查已关闭  ·  红点只在打开时更新",
+            }
+            .to_string();
+            std::thread::spawn(move || crate::background::sync(on));
+            st.invalidate();
+        }
         HIT_SET_THEME => {
             st.settings.theme = match idx {
-                1 => Theme::Light,
                 2 => Theme::Dark,
                 _ => Theme::System,
             };
@@ -935,6 +971,74 @@ impl AppState {
                     motion_row.top,
                     l.x1 - INSET,
                     motion_row.bottom,
+                ),
+                11,
+                false,
+                p.sub,
+            );
+        }
+
+        let background_row = gfx::rect(x0, motion_row.bottom, l.x1, motion_row.bottom + ROW);
+        self.gfx.line(
+            background_row.left,
+            background_row.top,
+            background_row.right,
+            background_row.top,
+            p.border,
+            0.6,
+        );
+        self.gfx.text(
+            "后台检查更新",
+            gfx::rect(
+                background_row.left + INSET,
+                background_row.top,
+                background_row.left + INSET + LABEL_W,
+                background_row.bottom,
+            ),
+            12,
+            true,
+            p.text,
+        );
+        for (i, (r, label)) in l.background_chips.iter().zip(BACKGROUND_LABELS).enumerate() {
+            let on = if i == 0 {
+                self.settings.background_check
+            } else {
+                !self.settings.background_check
+            };
+            let hot = self.hover == Some((HIT_SET_BACKGROUND, i));
+            self.gfx.round(
+                *r,
+                9.0,
+                if on {
+                    p.accent
+                } else if hot {
+                    p.hover
+                } else {
+                    p.subtle
+                },
+            );
+            self.gfx
+                .center_text(label, *r, 11, on, if on { p.on_accent } else { p.text });
+        }
+        // A portable copy has no stable path to point a task at, so the switch
+        // exists but cannot honestly promise a background check.
+        let installed =
+            std::env::current_exe().is_ok_and(|exe| crate::background::is_installed(&exe));
+        let hint = if !installed {
+            "便携版不注册计划任务，红点只在打开时更新"
+        } else if self.settings.background_check {
+            "计划任务每 6 小时检查一次，不打开软件也会更新红点"
+        } else {
+            "只在打开软件时检查"
+        };
+        if let Some(last) = l.background_chips.last() {
+            self.gfx.text(
+                hint,
+                gfx::rect(
+                    last.right + 16.0,
+                    background_row.top,
+                    l.x1 - INSET,
+                    background_row.bottom,
                 ),
                 11,
                 false,

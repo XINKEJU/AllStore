@@ -135,6 +135,15 @@ pub struct Settings {
     /// 0 = built-in default (3).
     #[serde(default)]
     pub max_concurrent: usize,
+    /// Keep a Windows scheduled task that checks for updates without opening
+    /// the window, so the desktop badge is not stale. Defaults on; portable
+    /// copies never register it (their path can move).
+    #[serde(default = "default_true")]
+    pub background_check: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -146,6 +155,7 @@ impl Default for Settings {
             motion: MotionStyle::Soft,
             download_dir: String::new(),
             max_concurrent: 0,
+            background_check: true,
         }
     }
 }

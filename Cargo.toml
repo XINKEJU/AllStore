@@ -3,6 +3,7 @@ name = "allstore"
 version = "1.0.0"
 edition = "2024"
 description = "AllStore — a pure, lightweight native Windows app store client"
+authors = ["XINKEJU"]
 license = "MIT"
 build = "build.rs"
 

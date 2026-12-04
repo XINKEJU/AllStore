@@ -121,6 +121,7 @@ foreach ($n in @("AllStore.lnk", "AllStore.url")) {
 $d = Join-Path ([Environment]::GetFolderPath("Desktop")) "AllStore.lnk"
 if (Test-Path $d) { Remove-Item $d -Force }
 Remove-Item "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AllStore" -Recurse -Force -ErrorAction SilentlyContinue
+Remove-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "AllStore" -ErrorAction SilentlyContinue
 Get-Process allstore -ErrorAction SilentlyContinue | ForEach-Object {
     try { if ($_.Path -like "$dir\*") { Stop-Process -Id $_.Id -Force } } catch {}
 }

@@ -16,8 +16,9 @@ use windows::Win32::UI::Shell::{
 use crate::app::{
     AppState, BTN_H, FocusHit, GAP, HIT_SET_ACCENT, HIT_SET_ADD, HIT_SET_BACKGROUND,
     HIT_SET_CONCURRENCY, HIT_SET_DIR, HIT_SET_DIR_RESET, HIT_SET_FIELD, HIT_SET_MOTION,
-    HIT_SET_QUIET, HIT_SET_REMOVE, HIT_SET_SELF_CHECK, HIT_SET_SELF_GET, HIT_SET_THEME,
-    HIT_SET_TOGGLE, NAV_W, PAD, STATUS_H, TOP_H, WM_APP_SELFUPDATE, draw_button, in_rect, post,
+    HIT_SET_QUIET, HIT_SET_REMOVE, HIT_SET_SELF_CHECK, HIT_SET_SELF_GET, HIT_SET_STARTUP,
+    HIT_SET_THEME, HIT_SET_TOGGLE, NAV_W, PAD, STATUS_H, TOP_H, WM_APP_SELFUPDATE, draw_button,
+    in_rect, post,
 };
 use crate::downloads;
 use crate::gfx;
@@ -96,6 +97,7 @@ struct Layout {
     motion_chips: Vec<D2D_RECT_F>,
     background_chips: Vec<D2D_RECT_F>,
     quiet_chips: Vec<D2D_RECT_F>,
+    startup_chips: Vec<D2D_RECT_F>,
     about_card: D2D_RECT_F,
     about_check: D2D_RECT_F,
     about_get: D2D_RECT_F,
@@ -198,7 +200,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
 
     let dir_header_y = y;
     y += HEADER_H;
-    let dir_card = gfx::rect(x0, y, x1, y + CARD_PAD * 2.0 + ROW * 7.0);
+    let dir_card = gfx::rect(x0, y, x1, y + CARD_PAD * 2.0 + ROW * 8.0);
     let dir_row = gfx::rect(
         x0,
         dir_card.top + CARD_PAD,
@@ -223,6 +225,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
     let motion_row = gfx::rect(x0, accent_row.bottom, x1, accent_row.bottom + ROW);
     let background_row = gfx::rect(x0, motion_row.bottom, x1, motion_row.bottom + ROW);
     let quiet_row = gfx::rect(x0, background_row.bottom, x1, background_row.bottom + ROW);
+    let startup_row = gfx::rect(x0, quiet_row.bottom, x1, quiet_row.bottom + ROW);
     let chip_y = conc_row.top + (ROW - 30.0) * 0.5;
     // One control column for every two-column row, including the chip rows.
     let control_left = |base: &D2D_RECT_F| base.left + INSET + LABEL_W + COL_GAP;
@@ -284,6 +287,16 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
         })
         .collect();
 
+    let mut chip_x = control_left(&startup_row);
+    let startup_chips: Vec<D2D_RECT_F> = QUIET_W
+        .iter()
+        .map(|w| {
+            let r = chip(chip_x, chip_y.max(startup_row.top + 12.0), *w);
+            chip_x = r.right + 8.0;
+            r
+        })
+        .collect();
+
     let about_header_y = dir_card.bottom + SECTION_GAP;
     y = about_header_y + HEADER_H;
     let about_card = gfx::rect(x0, y, x1, y + 96.0);
@@ -320,6 +333,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
         motion_chips,
         background_chips,
         quiet_chips,
+        startup_chips,
         about_card,
         about_check,
         about_get,
@@ -374,10 +388,11 @@ pub(crate) fn focus_targets(st: &AppState) -> Vec<FocusHit> {
     for (i, r) in l.quiet_chips.iter().enumerate() {
         out.push(FocusHit::new(*r, HIT_SET_QUIET, i));
     }
-    out.push(FocusHit::new(l.about_check, HIT_SET_SELF_CHECK, 0));
-    if st.self_update.is_some() {
-        out.push(FocusHit::new(l.about_get, HIT_SET_SELF_GET, 0));
+    for (i, r) in l.startup_chips.iter().enumerate() {
+        out.push(FocusHit::new(*r, HIT_SET_STARTUP, i));
     }
+    out.push(FocusHit::new(l.about_check, HIT_SET_SELF_CHECK, 0));
+    out.push(FocusHit::new(l.about_get, HIT_SET_SELF_GET, 0));
     out
 }
 
@@ -393,7 +408,7 @@ pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> 
 /// instead of falling through to the shared handlers. They used to be a
 /// contiguous id range, which silently orphaned every id added after it — the
 /// motion and background chips were drawn, hovered, and then dropped.
-pub(crate) const WIDGET_KINDS: [u8; 14] = [
+pub(crate) const WIDGET_KINDS: [u8; 15] = [
     HIT_SET_TOGGLE,
     HIT_SET_FIELD,
     HIT_SET_ADD,
@@ -406,6 +421,7 @@ pub(crate) const WIDGET_KINDS: [u8; 14] = [
     HIT_SET_MOTION,
     HIT_SET_BACKGROUND,
     HIT_SET_QUIET,
+    HIT_SET_STARTUP,
     HIT_SET_SELF_CHECK,
     HIT_SET_SELF_GET,
 ];
@@ -586,6 +602,25 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             .to_string();
             st.invalidate();
         }
+        HIT_SET_STARTUP => {
+            let on = idx == 0;
+            if st.autostart == on {
+                return;
+            }
+            match crate::autostart::set_enabled(on) {
+                Ok(()) => {
+                    st.autostart = on;
+                    st.status = if on {
+                        "已设置开机启动  ·  登录 Windows 后最小化运行"
+                    } else {
+                        "已关闭开机启动"
+                    }
+                    .to_string();
+                    st.invalidate();
+                }
+                Err(e) => st.status = e,
+            }
+        }
         HIT_SET_THEME => {
             // Order matches THEME_LABELS: 跟随系统 / 浅色 / 深色. Index 1 used
             // to fall through to System, so "浅色" did nothing on a dark PC.
@@ -618,6 +653,7 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
         HIT_SET_SELF_CHECK => st.check_self_update(),
         HIT_SET_SELF_GET => {
             let Some(rel) = st.self_update.clone() else {
+                crate::selfupdate::open_url(crate::selfupdate::RELEASES_PAGE);
                 return;
             };
             match rel.asset {
@@ -1281,6 +1317,67 @@ impl AppState {
             );
         }
 
+        let startup_row = gfx::rect(x0, quiet_row.bottom, l.x1, quiet_row.bottom + ROW);
+        self.gfx.line(
+            startup_row.left,
+            startup_row.top,
+            startup_row.right,
+            startup_row.top,
+            p.border,
+            0.6,
+        );
+        self.gfx.text(
+            "开机自动启动",
+            gfx::rect(
+                startup_row.left + INSET,
+                startup_row.top,
+                startup_row.left + INSET + LABEL_W,
+                startup_row.bottom,
+            ),
+            12,
+            true,
+            p.text,
+        );
+        for (i, (r, label)) in l.startup_chips.iter().zip(QUIET_LABELS).enumerate() {
+            let on = if i == 0 {
+                self.autostart
+            } else {
+                !self.autostart
+            };
+            let hot = self.hover == Some((HIT_SET_STARTUP, i));
+            self.gfx.round(
+                *r,
+                9.0,
+                if on {
+                    p.accent
+                } else if hot {
+                    p.hover
+                } else {
+                    p.subtle
+                },
+            );
+            self.gfx
+                .center_text(label, *r, 11, on, if on { p.on_accent } else { p.text });
+        }
+        if let Some(last) = l.startup_chips.last() {
+            self.gfx.text(
+                if self.autostart {
+                    "登录 Windows 后最小化运行，不抢焦点"
+                } else {
+                    "需要时再打开，不写开机启动项"
+                },
+                gfx::rect(
+                    last.right + 16.0,
+                    startup_row.top,
+                    l.x1 - INSET,
+                    startup_row.bottom,
+                ),
+                11,
+                false,
+                p.sub,
+            );
+        }
+
         // --- about / self-update ---------------------------------------------
         self.gfx.text(
             "关于",
@@ -1331,7 +1428,6 @@ impl AppState {
                 p.sub
             },
         );
-        let has_update = self.self_update.is_some();
         draw_button(
             &mut self.gfx,
             p,
@@ -1345,6 +1441,10 @@ impl AppState {
             self.hover == Some((HIT_SET_SELF_CHECK, 0)),
             self.checking_update,
         );
+        // The releases page is a perfectly good destination even when no
+        // update is pending, so this button is never disabled. A published
+        // installer opens directly; otherwise the user lands on the release
+        // notes and can choose an asset.
         let get_label = if self.self_update.as_ref().is_some_and(|r| r.asset.is_some()) {
             "下载安装包"
         } else {
@@ -1355,9 +1455,21 @@ impl AppState {
             p,
             l.about_get,
             get_label,
-            has_update,
+            false,
             self.hover == Some((HIT_SET_SELF_GET, 0)),
-            !has_update,
+            false,
+        );
+        self.gfx.text(
+            "作者 XINKEJU · MIT License",
+            gfx::rect(
+                l.about_card.left + INSET,
+                l.about_card.top + 72.0,
+                l.about_check.left - 16.0,
+                l.about_card.bottom - 6.0,
+            ),
+            11,
+            false,
+            p.sub,
         );
 
         // Section gaps are generous; keep the last card clear of the status bar.
@@ -1546,6 +1658,7 @@ mod tests {
             HIT_SET_MOTION,
             HIT_SET_BACKGROUND,
             HIT_SET_QUIET,
+            HIT_SET_STARTUP,
         ] {
             assert!(owns(kind), "chip id {kind} is not claimed by the page");
         }
@@ -1564,12 +1677,19 @@ mod tests {
         let l = layout_at(W, 0.0, 0);
         assert_eq!(l.background_chips.len(), BACKGROUND_LABELS.len());
         assert_eq!(l.quiet_chips.len(), QUIET_LABELS.len());
-        for r in l.background_chips.iter().chain(l.quiet_chips.iter()) {
+        assert_eq!(l.startup_chips.len(), QUIET_LABELS.len());
+        for r in l
+            .background_chips
+            .iter()
+            .chain(l.quiet_chips.iter())
+            .chain(l.startup_chips.iter())
+        {
             assert!(r.right <= l.dir_card.right - INSET);
             assert!(r.bottom <= l.dir_card.bottom);
         }
         assert!(l.quiet_chips[0].top > l.background_chips[0].bottom);
+        assert!(l.startup_chips[0].top > l.quiet_chips[0].bottom);
         // The about card has to start below the new row, not overlap it.
-        assert!(l.about_card.top > l.quiet_chips[0].bottom);
+        assert!(l.about_card.top > l.startup_chips[0].bottom);
     }
 }

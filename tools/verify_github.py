@@ -127,7 +127,8 @@ def main():
     names = {c[0]: c[1] for c in cands}
     out, bad = [], []
     try:
-        prev = {x["repo"]: x for x in json.load(open(sys.argv[2], encoding="utf-8"))}
+        prev = {x["repo"]: x for x in json.load(open(sys.argv[2], encoding="utf-8"))
+                if "version" in x and "asset" in x}
     except Exception:  # noqa: BLE001 - first run
         prev = {}
     t = time.time()

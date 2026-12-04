@@ -463,6 +463,8 @@ pub const HIT_SET_BACKGROUND: u8 = 49;
 pub const HIT_SET_QUIET: u8 = 50;
 /// Accent-colour chip (follow Windows / brand blue) on the settings page.
 pub const HIT_SET_ACCENT: u8 = 51;
+/// "Start with Windows" chips on the settings page.
+pub const HIT_SET_STARTUP: u8 = 52;
 /// The thin scroll indicator is a real control: click the track to jump,
 /// drag the thumb to scroll continuously.
 pub const HIT_SCROLL_BAR: u8 = 47;
@@ -1089,6 +1091,8 @@ pub struct AppState {
     /// User preferences (enabled sources, custom sources, theme, download
     /// folder, concurrency), persisted next to the catalog cache.
     pub settings: source::Settings,
+    /// Whether an HKCU Run entry currently starts AllStore with Windows.
+    pub autostart: bool,
     /// Cached result of the OS accessibility flag, refreshed on
     /// WM_SETTINGCHANGE. It overrides the in-app intensity selector.
     pub(crate) system_reduced: bool,
@@ -1317,6 +1321,7 @@ impl AppState {
             badge_count: u32::MAX,
             badge_hicon: None,
             settings: source::load_settings(),
+            autostart: crate::autostart::enabled(),
             system_reduced: system_reduce_motion(),
             field: None,
             field_caret: 0,

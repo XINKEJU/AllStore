@@ -13,6 +13,9 @@ use windows::core::{HSTRING, PCWSTR, w};
 use crate::net;
 
 const API: &str = "https://api.github.com/repos/XINKEJU/AllStore/releases/latest";
+/// Human-facing releases page, used when the API check has not run or found
+/// nothing newer.
+pub const RELEASES_PAGE: &str = "https://github.com/XINKEJU/AllStore/releases/latest";
 
 #[derive(Clone, Debug)]
 pub struct Release {

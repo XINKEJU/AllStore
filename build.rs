@@ -14,13 +14,10 @@ fn main() {
     res.set_icon("assets/allstore.ico");
     res.set("ProductName", "AllStore");
     res.set("FileDescription", "AllStore — native Windows app store");
-    res.set(
-        "LegalCopyright",
-        "© 2026 AllStore contributors — MIT License",
-    );
+    res.set("LegalCopyright", "© 2026 XINKEJU — MIT License");
     res.set("OriginalFilename", "allstore.exe");
     res.set("InternalName", "allstore");
-    res.set("CompanyName", "AllStore");
+    res.set("CompanyName", "XINKEJU");
 
     // winresource derives FileVersion/ProductVersion from the crate version, so
     // there is a single source of truth (Cargo.toml).

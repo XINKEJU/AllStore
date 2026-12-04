@@ -5,6 +5,7 @@
 
 mod app;
 mod appx;
+mod autostart;
 mod background;
 mod badge;
 mod catcache;
@@ -278,9 +279,15 @@ fn main() {
         std::thread::spawn(move || background::sync(&settings));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
+        // A Run entry passes `--startup`; the user asked the app to be
+        // available at login, not to steal focus from the desktop. Open it
+        // minimized on the taskbar and let the first click restore it.
+        let startup = std::env::args_os().any(|a| a == "--startup");
         let _ = ShowWindow(
             hwnd,
-            if placement.is_some_and(|p| p.maximized) {
+            if startup {
+                SW_SHOWMINNOACTIVE
+            } else if placement.is_some_and(|p| p.maximized) {
                 SW_MAXIMIZE
             } else {
                 SW_SHOW

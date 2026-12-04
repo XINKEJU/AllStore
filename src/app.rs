@@ -913,6 +913,11 @@ pub struct AppState {
     /// Scrollbar geometry from the last painted frame, shared with hit testing.
     scroll_max: i32,
     scroll_drag: Option<f32>,
+    /// The control armed by the last button-down, with where it was pressed.
+    /// A click fires on the release, not on the press: Windows users press,
+    /// look, then let go, and a slip of the pointer should not run whatever
+    /// the button happened to start on.
+    press: Option<(u8, usize, f32, f32)>,
     /// Measured detail text is expensive; it only changes with the row,
     /// remote description, width or local inventory snapshot.
     detail_layout_cache: Option<((usize, u64, u32), DetailLayout)>,
@@ -1183,6 +1188,7 @@ impl AppState {
             tooltip_text: None,
             scroll_max: 0,
             scroll_drag: None,
+            press: None,
             detail_layout_cache: None,
             entry_anim: Motion::new(1.0),
             nav_pill: Motion::new(0.0),
@@ -5121,6 +5127,12 @@ impl AppState {
                 }
                 Some(LRESULT(0))
             }
+            WM_CAPTURECHANGED => {
+                // A modal, a shell drag or another window took the capture; the
+                // button-press we were holding is no longer ours to resolve.
+                self.press = None;
+                None
+            }
             WM_KILLFOCUS => {
                 self.caret_on = false;
                 self.invalidate();
@@ -5221,15 +5233,43 @@ impl AppState {
                 let s = self.gfx.scale.max(0.5);
                 let x = ((lparam.0 as u32) & 0xFFFF) as i16 as f32 / s;
                 let y = (((lparam.0 as u32) >> 16) & 0xFFFF) as i16 as f32 / s;
-                self.hit(x, y);
+                let target = self.hit_test(x, y);
+                if target == Some((HIT_SCROLL_BAR, 0)) {
+                    // The one control that has to react on the press: the
+                    // thumb follows the pointer for as long as it is held.
+                    self.hit(x, y);
+                } else if let Some((id, i)) = target {
+                    // Everything else waits. Arming the target and taking the
+                    // capture means the release is delivered here even when the
+                    // pointer ends up outside the window.
+                    self.press = Some((id, i, x, y));
+                    unsafe {
+                        let _ = SetCapture(self.hwnd);
+                    }
+                }
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
+                let s = self.gfx.scale.max(0.5);
+                let x = ((lparam.0 as u32) & 0xFFFF) as i16 as f32 / s;
+                let y = (((lparam.0 as u32) >> 16) & 0xFFFF) as i16 as f32 / s;
                 if self.scroll_drag.take().is_some() {
                     unsafe {
                         let _ = ReleaseCapture();
                     }
                     self.invalidate();
+                    return Some(LRESULT(0));
+                }
+                if let Some((id, i, _, _)) = self.press.take() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    // Only a release over the control that was pressed counts.
+                    // Pressing one button and letting go over its neighbour
+                    // must not run either of them.
+                    if self.hit_test(x, y) == Some((id, i)) {
+                        self.hit(x, y);
+                    }
                 }
                 Some(LRESULT(0))
             }

@@ -42,7 +42,13 @@ if (Test-Path $stage) { [System.IO.Directory]::Delete($stage, $true) }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item $exe (Join-Path $stage "AllStore.exe") -Force
 Copy-Item (Join-Path $root "LICENSE") $stage -Force
+Copy-Item (Join-Path $root "README.md") $stage -Force
 Copy-Item (Join-Path $root "installer\PORTABLE.txt") $stage -Force
+# `install.ps1` reads this file before falling back to Cargo.toml, which the
+# portable bundle does not ship.
+Set-Content -LiteralPath (Join-Path $stage "VERSION") -Value $ver -Encoding ASCII
+# The portable notes point at install.ps1, so it has to be in the archive.
+Copy-Item (Join-Path $root "install.ps1") $stage -Force
 
 $zip = Join-Path $root "dist\AllStore-$ver-windows-x64.zip"
 if (Test-Path $zip) { [System.IO.File]::Delete($zip) }

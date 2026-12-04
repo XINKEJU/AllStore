@@ -104,6 +104,19 @@ pub enum Theme {
     Dark,
 }
 
+/// Which accent the controls (buttons, chips, the logo tile, link-like labels)
+/// are painted with. `System` follows the Windows personalisation colour,
+/// including the wallpaper-derived "automatic" choice; `Brand` pins the
+/// AllStore blue. The accent is independent of the light/dark switch: Windows
+/// stores them separately and so does this file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccentMode {
+    #[default]
+    System,
+    Brand,
+}
+
 /// How much motion the interface uses. `Soft` is the Windows-like default;
 /// `Lively` adds a longer, springier transition; `Reduced` keeps only a short
 /// colour fade. The system accessibility flag always wins over this choice.
@@ -127,6 +140,8 @@ pub struct Settings {
     pub custom: Vec<CustomSource>,
     #[serde(default)]
     pub theme: Theme,
+    #[serde(default)]
+    pub accent: AccentMode,
     #[serde(default)]
     pub motion: MotionStyle,
     /// Empty = `%USERPROFILE%\Downloads`.
@@ -165,6 +180,7 @@ impl Default for Settings {
             disabled: Vec::new(),
             custom: Vec::new(),
             theme: Theme::System,
+            accent: AccentMode::System,
             motion: MotionStyle::Soft,
             download_dir: String::new(),
             max_concurrent: 0,
@@ -419,7 +435,7 @@ pub fn repair_links(token: &str, apps: &mut Vec<App>, note: &mut dyn FnMut(&str)
         }
     }
     if !unknown.is_empty() {
-        note(&format!("正在校验 {} 条下载链接…", unknown.len()));
+        note(&format!("正在确认 {} 个下载地址…", unknown.len()));
         stats.probed = unknown.len();
         for (url, ok) in probe_urls(unknown) {
             check.record(&url, ok);
@@ -601,7 +617,7 @@ pub struct Catalog {
 
 /// Fetch every enabled source and merge the results. `progress(done, total)`
 /// counts requests so the UI can show a determinate bar during start-up, while
-/// `note(text)` carries the free-form stage line ("正在校验 227 条下载链接…").
+/// `note(text)` carries the free-form stage line ("正在确认 227 个下载地址…").
 pub fn catalog(
     token: &str,
     progress: &mut (dyn FnMut(usize, usize) + Send),
@@ -693,7 +709,7 @@ pub fn catalog(
                     // A panicked worker never reaches its own tick; keep the
                     // counter honest so the bar still ends at total/total.
                     tick();
-                    Err(format!("{} 源线程异常", jobs[i]))
+                    Err(format!("{} 暂时无法加载", jobs[i]))
                 })
             })
             .collect()
@@ -715,7 +731,8 @@ pub fn catalog(
             Ok(_) => warnings.push(format!("{} 源没有返回任何应用", name)),
             Err(e) => {
                 net::log(&format!("SOURCE {} FAIL {}", name, e));
-                warnings.push(format!("{} 源不可用：{}", name, e));
+                crate::net::log(&format!("SOURCE {} failed: {}", name, e));
+                warnings.push(format!("{} 来源暂时不可用，已跳过", name));
             }
         }
     }

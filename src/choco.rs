@@ -81,10 +81,23 @@ fn installable(apps: Vec<App>, verdicts: &Verdicts) -> Vec<App> {
 pub fn cached() -> Vec<App> {
     match load_cache() {
         Some((saved_at, apps, verdicts)) if now().saturating_sub(saved_at) < TTL => {
-            installable(apps, &verdicts)
+            plain(installable(apps, &verdicts))
         }
         _ => Vec::new(),
     }
+}
+
+/// Snapshots written before the 1.0 copy pass call this a "community
+/// package"; the shelf is already vetted, so present it as a software library.
+fn plain(mut apps: Vec<App>) -> Vec<App> {
+    for a in &mut apps {
+        if let Some(d) = &mut a.desc
+            && let Some(rest) = d.strip_prefix("Chocolatey 社区包 · ")
+        {
+            *d = format!("Chocolatey 软件库 · {rest}");
+        }
+    }
+    apps
 }
 
 /// True when every listed package has been judged. Until then a background
@@ -361,9 +374,9 @@ fn parse_entry(entry: &str) -> Option<App> {
     };
     let category = crate::classify::category(&format!("{tags} {summary}"));
     let desc = if author.trim().is_empty() {
-        format!("Chocolatey 社区包 · {category}")
+        format!("Chocolatey 软件库 · {category}")
     } else {
-        format!("Chocolatey 社区包 · {}", author.trim())
+        format!("Chocolatey 软件库 · {}", author.trim())
     };
     Some(App {
         // `choco:` keeps the id unique across sources and tells the downloader

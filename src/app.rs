@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{
     ScreenToClient, UpdateWindow, ValidateRect,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ITaskbarList3;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -222,6 +222,34 @@ fn system_reduce_motion() -> bool {
     }
     .is_ok();
     ok && enabled == 0
+}
+
+/// Two colours for an application with no usable icon: a stable tint picked
+/// from the name, and a glyph that stays readable on it. The old fallback
+/// painted every missing logo with the same accent, which made a page of
+/// icon-less tools look like a page of identical placeholders.
+pub(crate) fn monogram_colors(p: &Palette, name: &str) -> (Color, Color) {
+    let mut h: u32 = 2_166_136_261;
+    for b in name.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16_777_619);
+    }
+    let tints = [p.accent, p.net_line, p.success, p.warning];
+    let tint = tints[(h as usize) % tints.len()];
+    let dark = p.bg.0 + p.bg.1 + p.bg.2 < 1.2;
+    let glyph = if dark {
+        tint.mix(Color(1.0, 1.0, 1.0, 1.0), 0.32)
+    } else {
+        tint.mix(Color(0.0, 0.0, 0.0, 1.0), 0.28)
+    };
+    (p.card.mix(tint, if dark { 0.20 } else { 0.12 }), glyph)
+}
+
+/// `COLORREF` is `0x00BBGGRR`: blue in the low byte, not the high one. Feeding
+/// an RGB value straight to DWM tints the title bar with blue/red swapped.
+fn colorref(c: gfx::Color) -> u32 {
+    let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (ch(c.0) << 16) | (ch(c.1) << 8) | ch(c.2)
 }
 
 /// Set once the cached catalog is on screen. `start_load` reads it to word
@@ -433,6 +461,8 @@ pub const HIT_SET_MOTION: u8 = 48;
 pub const HIT_SET_BACKGROUND: u8 = 49;
 /// Quiet-hours chip (23:00–07:00) on the settings page.
 pub const HIT_SET_QUIET: u8 = 50;
+/// Accent-colour chip (follow Windows / brand blue) on the settings page.
+pub const HIT_SET_ACCENT: u8 = 51;
 /// The thin scroll indicator is a real control: click the track to jump,
 /// drag the thumb to scroll continuously.
 pub const HIT_SCROLL_BAR: u8 = 47;
@@ -1080,6 +1110,32 @@ pub struct AppState {
     /// the Store: the package repository is re-read until the app shows up, so
     /// the card turns into 打开 without a refresh.
     pub(crate) store_watch: Option<(String, Instant, Instant)>,
+    /// Keyboard focus, as an index into `collect_focus()` for the current
+    /// page. `None` means the pointer is driving. Recomputed geometry each
+    /// frame, so a scroll or resize never leaves the ring on a stale rect.
+    focus: Option<usize>,
+    /// False after the mouse moves: a ring follows the keyboard, not the
+    /// cursor, and hiding it on mouse input is the Windows convention.
+    focus_visible: bool,
+}
+
+/// One stop on the Tab chain: a rectangle the page already draws, and the
+/// target a click at its centre would produce. Reusing the hit target (rather
+/// than inventing a second action enum) is what keeps the pointer and the
+/// keyboard honest with each other.
+#[derive(Clone, Copy)]
+pub(crate) struct FocusHit {
+    pub rect: D2D_RECT_F,
+    pub target: (u8, usize),
+}
+
+impl FocusHit {
+    pub(crate) fn new(rect: D2D_RECT_F, kind: u8, index: usize) -> Self {
+        Self {
+            rect,
+            target: (kind, index),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,6 +1328,8 @@ impl AppState {
             online: crate::net::online(),
             last_net_probe: Instant::now(),
             store_watch: None,
+            focus: None,
+            focus_visible: false,
         };
         downloads::set_max_concurrent(state.settings.concurrency());
         // Restore where the user left the list: source chip, active tab and
@@ -1344,21 +1402,6 @@ impl AppState {
             // 推荐 — the click looked ignored. The local rows for that
             // category go up now and the worker fills in the rest.
             if i != 0 {
-                state.select_nav(i);
-            }
-        }
-        // Test hook: open a fixed page regardless of the remembered one, so a
-        // probe can reach a page without hunting sidebar coordinates. Accepts
-        // "library" or a sidebar label ("推荐", "影音图像", …).
-        if let Some(page) = std::env::var("ALLSTORE_START_PAGE")
-            .ok()
-            .filter(|p| !p.is_empty())
-        {
-            if page.eq_ignore_ascii_case("library") {
-                state.show_library();
-            } else if page.eq_ignore_ascii_case("settings") {
-                state.open_settings();
-            } else if let Some(i) = state.nav.iter().position(|n| n.label == page) {
                 state.select_nav(i);
             }
         }
@@ -2120,13 +2163,13 @@ impl AppState {
                 self.apps.len()
             ),
             None if self.sources.len() > 1 => format!(
-                "{}  ·  {} 个源  ·  共 {} 款应用  ·  纯净模式（无运营位 / 无遥测）",
+                "{}  ·  {} 个来源  ·  共 {} 款应用  ·  无广告 · 不收集使用数据",
                 title,
                 self.sources.len(),
                 self.apps.len()
             ),
             None => format!(
-                "{}  ·  共 {} 款应用  ·  纯净模式（无运营位 / 无遥测）",
+                "{}  ·  共 {} 款应用  ·  无广告 · 不收集使用数据",
                 title,
                 self.apps.len()
             ),
@@ -2549,6 +2592,10 @@ impl AppState {
     /// Play the content slide and staggered card entry. Both restart from
     /// zero so a fast double navigation never accumulates stale progress.
     pub(crate) fn bump_page(&mut self) {
+        // A new page has new geometry; an old index would land on an unrelated
+        // control (or nothing) on the first Tab.
+        self.focus = None;
+        self.focus_visible = false;
         self.page_anim.snap(0.0);
         self.page_anim.set(1.0);
         self.entry_anim.snap(0.0);
@@ -2793,25 +2840,64 @@ impl AppState {
     }
 
     /// Push the configured theme into the renderer and the title bar. Called at
-    /// start-up, when the user picks another theme, and when Windows reports a
-    /// theme change while the preference is "follow system".
+    /// start-up, when the user picks another theme or accent, and when Windows
+    /// reports a personalisation change while the preference is "follow
+    /// system".
     pub(crate) fn apply_theme(&mut self) {
         let dark = match self.settings.theme {
             source::Theme::Light => false,
             source::Theme::Dark => true,
             source::Theme::System => gfx::system_dark(),
         };
-        if dark != self.gfx.is_dark() {
-            self.gfx.set_dark(dark);
+        // The accent is a separate switch: a user may pin the light theme and
+        // still want the wallpaper's colour (or the reverse). High contrast
+        // wins over both: Windows' chosen foreground/background pair is the
+        // one the user can actually read.
+        let high_contrast = gfx::system_high_contrast();
+        let accent = match self.settings.accent {
+            source::AccentMode::System => gfx::system_accent(),
+            source::AccentMode::Brand => None,
+        };
+        if self.gfx.set_theme(dark, accent, high_contrast) {
             self.invalidate();
         }
+        let p = self.gfx.pal;
         // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 on Windows 10 1809+.
         let value: i32 = if dark { 1 } else { 0 };
+        // 35/34/36 are Win11-only; older builds ignore them, which is fine —
+        // the frame then keeps the OS default instead of turning black.
+        let caption = if high_contrast {
+            p.panel
+        } else {
+            p.panel.mix(p.accent, 0.06)
+        };
+        let frame = if high_contrast { p.border } else { p.accent };
+        let caption_color = colorref(caption);
+        let frame_color = colorref(frame);
+        let text_color = colorref(p.text);
         unsafe {
             let _ = DwmSetWindowAttribute(
                 self.hwnd,
                 DWMWINDOWATTRIBUTE(20),
                 &value as *const i32 as *const c_void,
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWINDOWATTRIBUTE(35),
+                &caption_color as *const u32 as *const c_void,
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWINDOWATTRIBUTE(34),
+                &frame_color as *const u32 as *const c_void,
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWINDOWATTRIBUTE(36),
+                &text_color as *const u32 as *const c_void,
                 4,
             );
         }
@@ -3044,7 +3130,7 @@ impl AppState {
         if !self.apps[idx].has_remote_detail() {
             // Only the Lenovo API has a details endpoint. For other sources
             // the list metadata is the truth; asking would just log an error.
-            self.status = "应用详情  ·  数据来自聚合目录".into();
+            self.status = "应用详情  ·  信息来自应用目录".into();
             self.invalidate();
             return;
         }
@@ -3560,7 +3646,8 @@ impl AppState {
             if GetClientRect(self.hwnd, &mut rc).is_ok() {
                 let cw = ((rc.right - rc.left).max(1)) as u32;
                 let ch = ((rc.bottom - rc.top).max(1)) as u32;
-                if cw != self.gfx.phys_w || ch != self.gfx.phys_h {
+                let size_changed = cw != self.gfx.phys_w || ch != self.gfx.phys_h;
+                if size_changed {
                     self.gfx.resize(cw, ch);
                 }
                 let s = self.gfx.scale.max(0.5);
@@ -3619,6 +3706,7 @@ impl AppState {
         }
         self.draw_scrollbar(w, h);
         self.gfx.pop_clip();
+        self.draw_focus_ring();
         let t_scrollbar = Instant::now();
 
         // Probe: how many of the cards on screen still lack their logo. Cheap
@@ -3810,7 +3898,9 @@ impl AppState {
         );
 
         let sr = self.search_box_rect();
-        self.gfx.round(sr, 9.0, p.bg);
+        // A well, not a raised card: the search field is the one control that
+        // should read as cut into the header rather than floating on it.
+        self.gfx.round(sr, 9.0, p.well);
         self.gfx.outline(
             sr,
             9.0,
@@ -3910,8 +4000,8 @@ impl AppState {
         self.gfx.vgradient(
             gfx::rect(0.0, TOP_H, NAV_W, h - STATUS_H),
             0.0,
-            p.panel,
-            p.panel.mix(p.bg, 0.55),
+            p.sidebar,
+            p.sidebar.mix(p.bg, 0.22),
         );
         self.gfx
             .fill(gfx::rect(NAV_W - 1.0, TOP_H, NAV_W, h - STATUS_H), p.border);
@@ -4142,7 +4232,7 @@ impl AppState {
             }
             if chips.is_empty() {
                 self.gfx.text(
-                    "多源聚合",
+                    "多个来源",
                     gfx::rect(
                         hero.left + 24.0,
                         hero.top + 48.0,
@@ -4294,14 +4384,10 @@ impl AppState {
             let icon = gfx::rect(x0 + 16.0, y0 + 16.0, x0 + 80.0, y0 + 80.0);
             let key = a.logo_url().unwrap_or("");
             if !self.gfx.bitmap(key, icon) {
-                self.gfx.vgradient(
-                    icon,
-                    14.0,
-                    p.accent_soft.mix(Color(1.0, 1.0, 1.0, 1.0), 0.10),
-                    p.accent_soft,
-                );
+                let (tile, ink) = monogram_colors(&p, &a.name);
+                self.gfx.round(icon, 14.0, tile);
                 let ch: String = a.name.chars().take(1).collect();
-                self.gfx.center_text(&ch, icon, 24, true, p.accent);
+                self.gfx.center_text(&ch, icon, 24, true, ink);
             }
 
             let name_r = Self::card_name_rect(card);
@@ -4371,7 +4457,7 @@ impl AppState {
                             .and_then(|t| t.note.as_deref())
                             .is_some() =>
                     {
-                        "已下载  ·  来源摘要过期，签名已核验".into()
+                        "已下载  ·  安全校验通过".into()
                     }
                     DlState::Done if self.card_portable(i) => "已下载  ·  点击打开位置".into(),
                     DlState::Done => "已下载  ·  点击安装".into(),
@@ -4393,7 +4479,7 @@ impl AppState {
                     if *state == DlState::Failed {
                         p.danger
                     } else if *state == DlState::Done {
-                        p.accent
+                        p.success
                     } else {
                         p.sub
                     },
@@ -4420,7 +4506,13 @@ impl AppState {
                     Self::card_status_rect(card),
                     11,
                     false,
-                    if info.outdated { p.accent } else { p.sub },
+                    if info.outdated {
+                        p.warning
+                    } else if in_store {
+                        p.sub
+                    } else {
+                        p.success
+                    },
                 );
             } else {
                 // A portable package is delivered as a file, not installed;
@@ -4634,7 +4726,7 @@ impl AppState {
                 .and_then(|a| self.task_for(&a.name))
                 .and_then(|t| t.note.as_deref());
             let caption = if *state == DlState::Done && signature_note.is_some() {
-                "已下载  ·  来源摘要已过期，文件签名已核验".to_string()
+                "已下载  ·  安全校验通过".to_string()
             } else if *state == DlState::Done && self.detail_portable() {
                 "已下载  ·  便携包，点击右侧打开所在文件夹".to_string()
             } else if *state == DlState::Done {
@@ -4671,7 +4763,13 @@ impl AppState {
                 hint,
                 11,
                 false,
-                if info.outdated { p.accent } else { p.sub },
+                if info.outdated {
+                    p.warning
+                } else if matches!(info.launch, Some(Launch::Store(_))) {
+                    p.sub
+                } else {
+                    p.success
+                },
             );
         } else if self.detail_in_store() {
             self.gfx.text(
@@ -4957,16 +5055,7 @@ impl AppState {
             // the page still works.
             match target {
                 Some((HIT_SET_FIELD, i)) => {
-                    self.focus_search = false;
-                    self.blur_search();
-                    self.field = Some(if i == 0 {
-                        Field::SourceName
-                    } else {
-                        Field::SourceUrl
-                    });
-                    let len = self.field_text().map(|v| v.len()).unwrap_or(0);
-                    self.field_caret = len;
-                    self.caret_on = true;
+                    self.enter_field(i);
                     self.invalidate();
                     return;
                 }
@@ -4981,14 +5070,189 @@ impl AppState {
                 _ => self.field = None,
             }
         }
+        if target == Some((HIT_SEARCH_BOX, 0)) {
+            self.search_set_caret_x(x);
+        }
+        self.enter_target(target);
+    }
+
+    /// Focus one of the two custom-source fields and put the caret at the end.
+    /// Shared by the pointer path and the keyboard path, so Enter on a field
+    /// behaves exactly like clicking into it.
+    fn enter_field(&mut self, i: usize) {
+        self.focus_search = false;
+        self.blur_search();
+        self.field = Some(if i == 0 {
+            Field::SourceName
+        } else {
+            Field::SourceUrl
+        });
+        let len = self.field_text().map(|v| v.len()).unwrap_or(0);
+        self.field_caret = len;
+        self.caret_on = true;
+    }
+
+    /// The non-geometric part of a click: enter search, blur it, dispatch.
+    fn enter_target(&mut self, target: Option<(u8, usize)>) {
         let into_field = target == Some((HIT_SEARCH_BOX, 0));
         self.focus_search = into_field;
-        if into_field {
-            self.search_set_caret_x(x);
-        } else {
+        if !into_field {
             self.blur_search();
         }
         self.dispatch(target);
+    }
+
+    /// Every stop on the Tab chain for the current page and scroll position.
+    ///
+    /// Built from the same geometry the painter and `hit_test` use, in visual
+    /// order: header, sidebar, then the page. A control that cannot be clicked
+    /// right now (an off-screen row, the "get update" button when there is no
+    /// release) is simply absent, so Tab never lands on something invisible.
+    pub(crate) fn collect_focus(&self) -> Vec<FocusHit> {
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let mut out = Vec::with_capacity(64);
+        out.push(FocusHit::new(self.search_box_rect(), HIT_SEARCH_BOX, 0));
+        out.push(FocusHit::new(
+            Self::search_button_rect(w),
+            HIT_SEARCH_BTN,
+            0,
+        ));
+        out.push(FocusHit::new(Self::top_dl_rect(w), HIT_TOP_DL, 0));
+        out.push(FocusHit::new(Self::top_updates_rect(w), HIT_TOP_UPDATES, 0));
+        let pane_bottom = h - STATUS_H - 8.0;
+        for i in 0..self.nav.len() {
+            let r = self.nav_rect(i);
+            if r.bottom > TOP_H + 8.0 && r.top < pane_bottom - 36.0 {
+                out.push(FocusHit::new(r, HIT_NAV, i));
+            }
+        }
+        out.push(FocusHit::new(Self::gear_rect(h), HIT_SET_GEAR, 0));
+        match self.mode {
+            Mode::Settings => out.extend(settings_ui::focus_targets(self)),
+            Mode::Updates => out.extend(updates_ui::focus_targets(self)),
+            Mode::Downloads => out.extend(downloads::focus_targets(self)),
+            Mode::Library => out.extend(library::focus_targets(self)),
+            Mode::Detail => {
+                out.push(FocusHit::new(Self::back_rect(), HIT_BACK, 0));
+                if Self::download_rect(w).top < pane_bottom {
+                    out.push(FocusHit::new(Self::download_rect(w), HIT_DOWNLOAD, 0));
+                }
+                if !self.detail_in_store()
+                    && Self::reinstall_rect(w).top < pane_bottom
+                    && self.apps.get(self.detail_index).is_some_and(|a| {
+                        self.inventory
+                            .status(&a.name, a.version.as_deref())
+                            .is_some()
+                    })
+                {
+                    out.push(FocusHit::new(Self::reinstall_rect(w), HIT_REINSTALL, 0));
+                }
+            }
+            Mode::Browse => {
+                if self.load_error.is_some() && self.apps.is_empty() {
+                    let card = gfx::rect(
+                        NAV_W + PAD,
+                        TOP_H + HERO_H + 40.0,
+                        w - PAD,
+                        TOP_H + HERO_H + 212.0,
+                    );
+                    out.push(FocusHit::new(
+                        Self::retry_catalog_rect(card),
+                        HIT_RETRY_CATALOG,
+                        0,
+                    ));
+                }
+                out.push(FocusHit::new(Self::hero_dl_rect(w), HIT_DL_NAV, 0));
+                for (i, (r, _)) in self.source_chip_rects(w).iter().enumerate() {
+                    out.push(FocusHit::new(*r, HIT_SOURCE, i));
+                }
+                let (lo, hi) = self.visible_card_range(self.apps.len());
+                for i in lo..hi {
+                    if let Some(c) = self.card_rect(i)
+                        && c.1 < pane_bottom
+                        && c.3 > TOP_H
+                    {
+                        out.push(FocusHit::new(Self::install_rect(c), HIT_INSTALL, i));
+                        out.push(FocusHit::new(gfx::rect(c.0, c.1, c.2, c.3), HIT_CARD, i));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn move_focus(&mut self, delta: isize) {
+        let items = self.collect_focus();
+        if items.is_empty() {
+            return;
+        }
+        let len = items.len() as isize;
+        let next = match self.focus {
+            Some(i) if (i as isize) < len => (i as isize + delta + len) % len,
+            _ if delta > 0 => 0,
+            _ => len - 1,
+        } as usize;
+        self.focus = Some(next);
+        self.focus_visible = true;
+        // The field keeps its text; Tab only leaves it, so a half-typed source
+        // is not committed or thrown away by an accidental Tab.
+        self.field = None;
+        self.blur_search();
+        let r = items[next].rect;
+        let h = self.height as f32;
+        if r.left >= NAV_W {
+            let top = TOP_H + 8.0;
+            let bottom = h - STATUS_H - 8.0;
+            if r.top < top {
+                self.animate_scroll_to(self.scroll_target + (r.top - top));
+            } else if r.bottom > bottom {
+                self.animate_scroll_to(self.scroll_target + (r.bottom - bottom));
+            }
+        }
+        self.start_anim();
+        self.invalidate();
+    }
+
+    fn activate_focused(&mut self) {
+        let items = self.collect_focus();
+        let Some(i) = self.focus.filter(|i| *i < items.len()) else {
+            return;
+        };
+        let target = items[i].target;
+        if self.mode == Mode::Settings && settings_ui::owns(target.0) {
+            if target.0 == HIT_SET_FIELD {
+                self.enter_field(target.1);
+            } else {
+                self.focus_search = false;
+                self.blur_search();
+                self.field = None;
+                settings_ui::apply(self, target.0, target.1);
+            }
+        } else {
+            self.enter_target(Some(target));
+        }
+        self.focus = None;
+        self.focus_visible = false;
+        self.invalidate();
+    }
+
+    /// A two-ring focus marker: a hairline in text colour to stay visible on
+    /// any surface, then the accent on top. Drawn after the content clip so a
+    /// card that scrolls under the header never leaves half a ring behind.
+    fn draw_focus_ring(&mut self) {
+        if !self.focus_visible {
+            return;
+        }
+        let items = self.collect_focus();
+        let Some(i) = self.focus.filter(|i| *i < items.len()) else {
+            return;
+        };
+        let p = self.gfx.pal;
+        let r = items[i].rect;
+        let halo = gfx::rect(r.left - 3.0, r.top - 3.0, r.right + 3.0, r.bottom + 3.0);
+        self.gfx.outline(halo, 10.0, p.text, 1.0);
+        self.gfx.outline(r, 8.0, p.accent, 2.0);
     }
 
     /// Apply a hit target. Shared with the right-click menu so a menu command
@@ -5149,11 +5413,11 @@ impl AppState {
             }
             WM_SETTINGCHANGE => {
                 // Windows 11 lets the user flip the app theme from Settings
-                // while we are running. Follow it unless the user pinned an
-                // explicit theme on the settings page.
-                if self.settings.theme == source::Theme::System {
-                    self.apply_theme();
-                }
+                // while we are running, and it rewrites the accent value when
+                // the wallpaper-derived colour changes. Re-read both; a pinned
+                // theme or the brand accent simply keeps what it had, and
+                // `apply_theme` only repaints when the palette really moved.
+                self.apply_theme();
                 // The accessibility toggle can flip while the window is idle.
                 // With the pacer stopped there is no other repaint, so without
                 // this the settings hint stays stale until the next click even
@@ -5281,6 +5545,13 @@ impl AppState {
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE => {
+                // Pointer motion means the user is not navigating by keyboard;
+                // hide the ring without clearing the remembered stop, so the
+                // next Tab continues from the same place.
+                if self.focus_visible {
+                    self.focus_visible = false;
+                    self.invalidate();
+                }
                 let s = self.gfx.scale.max(0.5);
                 let x = ((lparam.0 as u32) & 0xFFFF) as i16 as f32 / s;
                 let y = (((lparam.0 as u32) >> 16) & 0xFFFF) as i16 as f32 / s;
@@ -5384,6 +5655,31 @@ impl AppState {
             WM_KEYDOWN => {
                 let key = wparam.0;
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                // Tab walks the page's controls. It is handled before the
+                // search box so a focused field can be left with the same key
+                // every other Windows app uses.
+                if key == 9 {
+                    self.move_focus(if shift { -1 } else { 1 });
+                    return Some(LRESULT(0));
+                }
+                if self.focus_visible && !self.focus_search && self.field.is_none() {
+                    match key {
+                        // Enter and Space press the focused control, the way
+                        // they press a focused button everywhere else.
+                        13 | 32 => {
+                            self.activate_focused();
+                            return Some(LRESULT(0));
+                        }
+                        27 => {
+                            self.focus = None;
+                            self.focus_visible = false;
+                            self.invalidate();
+                            return Some(LRESULT(0));
+                        }
+                        _ => {}
+                    }
+                }
                 if self.focus_search {
                     match key {
                         8 => self.search_backspace(),
@@ -6006,7 +6302,11 @@ pub fn start_load(hwnd_usize: usize) {
             // One merged list from every enabled source; the sidebar still
             // navigates Lenovo categories, the landing page shows everything.
             let mut progress = |d: usize, t: usize| {
-                let verb = if warm { "后台刷新" } else { "正在聚合" };
+                let verb = if warm {
+                    "后台刷新"
+                } else {
+                    "正在加载应用目录"
+                };
                 post(
                     hwnd_usize,
                     WM_APP_STATUS,
@@ -6071,7 +6371,7 @@ pub fn start_load(hwnd_usize: usize) {
                         post(
                             h,
                             WM_APP_STATUS,
-                            Payload::Status(format!("正在校验社区软件包 {}/{}…", done, total)),
+                            Payload::Status(format!("正在核对开源软件包 {}/{}…", done, total)),
                         );
                     }
                 };
@@ -6116,7 +6416,7 @@ pub fn start_load(hwnd_usize: usize) {
                         post(
                             h,
                             WM_APP_STATUS,
-                            Payload::Status(format!("正在读取 Scoop 清单 {}/{}…", done, total)),
+                            Payload::Status(format!("正在加载开源软件目录 {}/{}…", done, total)),
                         );
                     }
                 };
@@ -6511,6 +6811,26 @@ mod tests {
         let banner_bottom = TOP_H + 14.0 + HERO_H;
         assert!(banner_bottom < TOP_H + HERO_H + 28.0);
         assert!(TOP_H + HERO_H + 28.0 + CARD_H < MIN_H as f32);
+    }
+
+    /// DWM wants `0x00BBGGRR`; swapping red and blue here would tint the
+    /// title bar with the wrong channel and look almost plausible.
+    #[test]
+    fn colorref_packs_blue_in_the_low_byte() {
+        let c = colorref(Color(1.0, 0.5, 0.0, 1.0));
+        assert_eq!(c, 0x00FF8000);
+    }
+
+    /// Two icon-less apps should not share one identical placeholder; the
+    /// tile tint is stable per name but varies across names.
+    #[test]
+    fn monogram_tints_differ_between_apps() {
+        let p = gfx::palette(false);
+        let a = monogram_colors(&p, "Docker");
+        let b = monogram_colors(&p, "dotnet");
+        assert_ne!((a.0.0, a.0.1, a.0.2), (b.0.0, b.0.1, b.0.2));
+        let again = monogram_colors(&p, "Docker");
+        assert_eq!((a.0.0, a.0.1, a.0.2), (again.0.0, again.0.1, again.0.2));
     }
 
     #[test]

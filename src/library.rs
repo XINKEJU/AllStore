@@ -16,11 +16,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::app::{
-    AppState, BTN_H, GAP, HIT_LIB_LOCATE, HIT_LIB_OPEN, HIT_LIB_REFRESH, HIT_LIB_UNINSTALL,
-    HIT_LIB_UPDATE, Mode, NAV_W, PAD, ROW_H, STATUS_H, TOP_H, draw_button, in_rect,
+    AppState, BTN_H, FocusHit, GAP, HIT_LIB_LOCATE, HIT_LIB_OPEN, HIT_LIB_REFRESH,
+    HIT_LIB_UNINSTALL, HIT_LIB_UPDATE, Mode, NAV_W, PAD, ROW_H, STATUS_H, TOP_H, draw_button,
+    in_rect,
 };
 use crate::downloads;
-use crate::gfx::{self, Color};
+use crate::gfx;
 use crate::installed::{self, Installed};
 
 /// One row of the page. Built once per scan so painting does no registry or
@@ -135,7 +136,7 @@ impl AppState {
             )
         } else {
             format!(
-                "{} 个已安装  ·  全部为最新  ·  仅本地读取，不上传清单",
+                "{} 个已安装  ·  全部为最新  ·  只在本机读取，不上传任何数据",
                 total
             )
         };
@@ -226,14 +227,10 @@ impl AppState {
                 None => false,
             };
             if !drawn {
-                self.gfx.vgradient(
-                    icon,
-                    12.0,
-                    p.accent_soft.mix(Color(1.0, 1.0, 1.0, 1.0), 0.10),
-                    p.accent_soft,
-                );
+                let (tile, ink) = crate::app::monogram_colors(&p, &row.name);
+                self.gfx.round(icon, 12.0, tile);
                 let ch: String = row.name.chars().take(1).collect();
-                self.gfx.center_text(&ch, icon, 22, true, p.accent);
+                self.gfx.center_text(&ch, icon, 22, true, ink);
             }
 
             let slots = Self::lib_buttons(r);
@@ -263,7 +260,7 @@ impl AppState {
                 11,
                 false,
                 if row.update.is_some() {
-                    p.accent
+                    p.warning
                 } else {
                     p.sub
                 },
@@ -322,6 +319,29 @@ fn is_lib_hit(k: u8) -> bool {
         k,
         HIT_LIB_OPEN | HIT_LIB_LOCATE | HIT_LIB_UNINSTALL | HIT_LIB_UPDATE
     )
+}
+
+pub(crate) fn focus_targets(st: &AppState) -> Vec<FocusHit> {
+    let w = st.width as f32;
+    let mut out = Vec::with_capacity(1 + st.lib_rows.len() * 4);
+    out.push(FocusHit::new(
+        gfx::rect(w - 156.0, TOP_H + 16.0, w - PAD, TOP_H + 16.0 + BTN_H),
+        HIT_LIB_REFRESH,
+        0,
+    ));
+    for i in 0..st.lib_rows.len() {
+        let Some(r) = st.lib_row_rect(i) else {
+            continue;
+        };
+        let slots = AppState::lib_buttons(r);
+        if st.lib_rows[i].update.is_some() {
+            out.push(FocusHit::new(slots[0], HIT_LIB_UPDATE, i));
+        }
+        out.push(FocusHit::new(slots[1], HIT_LIB_OPEN, i));
+        out.push(FocusHit::new(slots[2], HIT_LIB_LOCATE, i));
+        out.push(FocusHit::new(slots[3], HIT_LIB_UNINSTALL, i));
+    }
+    out
 }
 
 pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> {
@@ -451,7 +471,7 @@ fn run_uninstaller(cmd: &str) -> Result<(), String> {
     if r.0 as isize > 32 {
         Ok(())
     } else {
-        Err(format!("ShellExecute 返回 {}", r.0 as isize))
+        Err(format!("无法启动该程序（错误码 {}）", r.0 as isize))
     }
 }
 

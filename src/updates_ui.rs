@@ -13,12 +13,13 @@ use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::HSTRING;
 
 use crate::app::{
-    AppState, BTN_H, CATALOG_MAX_AGE, GAP, HIT_ALL, HIT_CHECK, HIT_IGNORED_ALL, HIT_IGNORED_LIST,
-    HIT_IGNORED_RESTORE, HIT_ROW, HIT_ROW_IGNORE, HIT_ROW_UPDATE, Mode, NAV_W, PAD, Payload, ROW_H,
-    STATUS_H, TOP_H, WM_APP_UPDATE_DONE, WM_APP_UPDATE_PROGRESS, draw_button, in_rect, post,
+    AppState, BTN_H, CATALOG_MAX_AGE, FocusHit, GAP, HIT_ALL, HIT_CHECK, HIT_IGNORED_ALL,
+    HIT_IGNORED_LIST, HIT_IGNORED_RESTORE, HIT_ROW, HIT_ROW_IGNORE, HIT_ROW_UPDATE, Mode, NAV_W,
+    PAD, Payload, ROW_H, STATUS_H, TOP_H, WM_APP_UPDATE_DONE, WM_APP_UPDATE_PROGRESS, draw_button,
+    in_rect, post,
 };
 use crate::downloads::{DlState, Progress, fmt_size};
-use crate::gfx::{self, Color};
+use crate::gfx;
 use crate::installed::{self, Installed, Inventory};
 use crate::net;
 use crate::update::{self, UpdateItem};
@@ -475,13 +476,10 @@ pub(crate) fn verify_hash(
         "DL hash mismatch name={} want={} got={}",
         name, want, actual
     ));
-    let short = |h: &str| h[..h.len().min(12)].to_string();
     let Some(claim) = publisher.filter(|p| !p.trim().is_empty()) else {
         return Err(format!(
-            "SHA256 校验不通过：{} 的安装包内容与来源公布的不一致（来源 {}…，实际 {}…），已丢弃该文件",
-            name,
-            short(want),
-            short(&actual)
+            "{} 的安装包校验失败（SHA256 不一致），文件已丢弃，请重新下载",
+            name
         ));
     };
     match crate::signature::signer(std::path::Path::new(tmp)) {
@@ -495,14 +493,12 @@ pub(crate) fn verify_hash(
         // A signature that belongs to someone else is worse than no signature:
         // it proves the bytes are not the vendor's current build.
         Ok(signer) => Err(format!(
-            "SHA256 校验不通过，且文件的签名者是「{}」，与来源标注的「{}」不符，已丢弃该文件",
-            signer, claim
+            "{} 的安装包校验失败（SHA256 不一致），发布者「{}」与来源标注的「{}」不符，文件已丢弃",
+            name, signer, claim
         )),
         Err(why) => Err(format!(
-            "SHA256 校验不通过（来源 {}…，实际 {}…），{}",
-            short(want),
-            short(&actual),
-            why
+            "{} 的安装包校验失败（SHA256 不一致，{}），文件已丢弃，请重新下载",
+            name, why
         )),
     }
 }
@@ -783,7 +779,7 @@ impl AppState {
         self.last_check_attempt = Instant::now();
         self.update_progress = (0, 1);
         if announce {
-            self.status = "正在检查软件更新（本地比对，不上传本机软件清单）…".into();
+            self.status = "正在检查软件更新（只在本机比对，不上传任何数据）…".into();
             self.invalidate();
         }
         let h = self.hwnd_usize();
@@ -1052,7 +1048,7 @@ impl AppState {
                 )
             } else {
                 format!(
-                    "正在检查… {}/{}（本地比对，不上传本机软件清单）",
+                    "正在检查… {}/{}（只在本机比对）",
                     self.update_progress.0, self.update_progress.1
                 )
             }
@@ -1075,7 +1071,7 @@ impl AppState {
                 format!("{} 个可更新  ·  {}检查", self.updates.len(), when)
             } else {
                 format!(
-                    "{} 个可更新  ·  上次检查 {}  ·  仅本地比对",
+                    "{} 个可更新  ·  上次检查 {}  ·  只在本机比对",
                     self.updates.len(),
                     when
                 )
@@ -1155,10 +1151,23 @@ impl AppState {
             self.gfx.vgradient(
                 card,
                 16.0,
-                p.accent_soft.mix(p.accent, 0.12),
+                if viewing_ignored {
+                    p.accent_soft.mix(p.accent, 0.12)
+                } else {
+                    p.accent_soft.mix(p.success, 0.12)
+                },
                 p.accent_soft.mix(p.card, 0.20),
             );
-            self.gfx.outline(card, 16.0, p.accent.with_alpha(0.18), 0.9);
+            self.gfx.outline(
+                card,
+                16.0,
+                if viewing_ignored {
+                    p.accent.with_alpha(0.18)
+                } else {
+                    p.success.with_alpha(0.22)
+                },
+                0.9,
+            );
             self.gfx.text(
                 if viewing_ignored {
                     "没有被忽略的应用"
@@ -1188,7 +1197,7 @@ impl AppState {
                 } else {
                     format!("{} 小时前", ago / 3600)
                 };
-                format!("{}检查完成 · 本机软件均为最新 · 全程在本地比对", when)
+                format!("{}检查完成 · 本机软件均为最新 · 全程在本机完成", when)
             };
             self.gfx.text(
                 &empty_note,
@@ -1228,14 +1237,10 @@ impl AppState {
             let icon = gfx::rect(r.left + 16.0, r.top + 16.0, r.left + 68.0, r.top + 68.0);
             let key = u.logo.as_deref().unwrap_or("");
             if !self.gfx.bitmap(key, icon) {
-                self.gfx.vgradient(
-                    icon,
-                    12.0,
-                    p.accent_soft.mix(Color(1.0, 1.0, 1.0, 1.0), 0.10),
-                    p.accent_soft,
-                );
+                let (tile, ink) = crate::app::monogram_colors(&p, &u.name);
+                self.gfx.round(icon, 12.0, tile);
                 let ch: String = u.name.chars().take(1).collect();
-                self.gfx.center_text(&ch, icon, 22, true, p.accent);
+                self.gfx.center_text(&ch, icon, 22, true, ink);
             }
             let (upd, ign) = Self::row_buttons(r);
             let text_right = if viewing_ignored {
@@ -1411,51 +1416,46 @@ impl AppState {
 }
 
 /// Hit targets for the updates page, consumed by the shared hit-test in app.rs.
-pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> {
-    if in_rect(x, y, st.ignored_rect()) {
-        return Some((HIT_IGNORED_LIST, 0));
-    }
-    if in_rect(x, y, st.check_rect()) {
-        return Some((HIT_CHECK, 0));
-    }
-    if in_rect(x, y, st.all_rect()) {
-        return Some((
-            if st.ignored_view {
-                HIT_IGNORED_ALL
-            } else {
-                HIT_ALL
-            },
-            0,
-        ));
-    }
+pub(crate) fn focus_targets(st: &AppState) -> Vec<FocusHit> {
+    let mut out = Vec::with_capacity(4 + st.updates.len() * 3);
+    out.push(FocusHit::new(st.ignored_rect(), HIT_IGNORED_LIST, 0));
+    out.push(FocusHit::new(st.check_rect(), HIT_CHECK, 0));
+    out.push(FocusHit::new(
+        st.all_rect(),
+        if st.ignored_view {
+            HIT_IGNORED_ALL
+        } else {
+            HIT_ALL
+        },
+        0,
+    ));
     let rows = if st.ignored_view {
         st.ignored.len()
     } else {
         st.updates.len()
     };
     for i in 0..rows {
-        if let Some(r) = st.row_rect(i) {
-            let (upd, ign) = AppState::row_buttons(r);
-            if st.ignored_view {
-                if in_rect(x, y, upd) || in_rect(x, y, r) {
-                    return Some((HIT_IGNORED_RESTORE, i));
-                }
-                continue;
-            }
-            if in_rect(x, y, upd) {
-                return Some((HIT_ROW_UPDATE, i));
-            }
-            if in_rect(x, y, ign) {
-                return Some((HIT_ROW_IGNORE, i));
-            }
-            if in_rect(x, y, r) {
-                return Some((HIT_ROW, i));
-            }
+        let Some(r) = st.row_rect(i) else {
+            continue;
+        };
+        let (upd, ign) = AppState::row_buttons(r);
+        if st.ignored_view {
+            out.push(FocusHit::new(upd, HIT_IGNORED_RESTORE, i));
+            continue;
         }
+        out.push(FocusHit::new(upd, HIT_ROW_UPDATE, i));
+        out.push(FocusHit::new(ign, HIT_ROW_IGNORE, i));
+        out.push(FocusHit::new(r, HIT_ROW, i));
     }
-    None
+    out
 }
 
+pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> {
+    focus_targets(st)
+        .into_iter()
+        .find(|f| in_rect(x, y, f.rect))
+        .map(|f| f.target)
+}
 pub(crate) fn apply(st: &mut AppState, kind: u8, i: usize) {
     match kind {
         HIT_CHECK => st.start_update_check(),
@@ -1709,7 +1709,7 @@ mod tests {
             Some("Contoso Software"),
         )
         .unwrap_err();
-        assert!(err.contains("签名者"), "unexpected refusal: {err}");
+        assert!(err.contains("发布者"), "unexpected refusal: {err}");
         std::fs::remove_file(path).unwrap();
     }
 }

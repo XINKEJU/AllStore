@@ -353,7 +353,7 @@ impl Handles {
     }
     fn add(&mut self, h: *mut c_void) -> Result<*mut c_void, String> {
         if h.is_null() {
-            return Err("WinHTTP 句柄创建失败".into());
+            return Err("网络组件初始化失败，请重启软件".into());
         }
         self.handles.push(h);
         Ok(h)
@@ -773,13 +773,13 @@ fn one(
 /// in the text because [`crate::downloads::link_retryable`] keys off it.
 pub(crate) fn friendly_http_error(status: u32, body: &[u8]) -> String {
     let base = match status {
-        404 | 410 => format!("下载地址已失效（HTTP {}）", status),
-        403 => "下载被拒绝（HTTP 403），该地址可能需要登录或限制地区".to_string(),
-        407 => "系统代理要求身份验证（HTTP 407），请检查 Windows 代理设置".to_string(),
-        429 => "请求过于频繁（HTTP 429），请稍后重试".to_string(),
-        500..=599 => format!("下载服务器暂时不可用（HTTP {}）", status),
-        400..=499 => format!("下载请求被拒绝（HTTP {}）", status),
-        _ => format!("下载失败（HTTP {}）", status),
+        404 | 410 => "下载地址已失效，请重新获取".to_string(),
+        403 => "下载被拒绝，该地址可能需要登录或限制地区".to_string(),
+        407 => "系统代理需要身份验证，请检查 Windows 代理设置".to_string(),
+        429 => "请求太频繁，请稍后重试".to_string(),
+        500..=599 => "下载服务器暂时不可用，请稍后重试".to_string(),
+        400..=499 => "下载请求被拒绝，请稍后重试".to_string(),
+        _ => "下载失败，请稍后重试".to_string(),
     };
     // A plain-text body occasionally carries the real reason ("file not
     // found"); JSON or HTML noise is dropped instead of flooding the row.
@@ -931,7 +931,10 @@ pub fn register() -> Result<String, String> {
         .as_str()
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("注册失败：status={} 且未返回令牌", p.status))?;
+        .ok_or_else(|| {
+            log(&format!("FAIL register status={}", p.status));
+            "初始化失败，请检查网络后重试".to_string()
+        })?;
     log(&format!("TOKEN ok len={} status={}", token.len(), p.status));
     Ok(token)
 }
@@ -950,7 +953,12 @@ fn get(token: &str, path: &str) -> Result<serde_json::Value, String> {
         p.data.to_string().len()
     ));
     if p.status != 0 {
-        return Err(format!("接口返回 status {}", p.status));
+        log(&format!(
+            "GET {} service status={}",
+            path.split('?').next().unwrap_or(path),
+            p.status
+        ));
+        return Err("服务暂时不可用，请稍后重试".into());
     }
     Ok(p.data)
 }
@@ -1183,10 +1191,11 @@ mod tests {
         // A dead Tencent CDN answers with a JSON blob; the row must not show it.
         let body = br#"{"errorcode":-46628,"errormsg":"file not found"}"#;
         let msg = friendly_http_error(404, body);
-        assert!(msg.contains("下载地址已失效"), "{}", msg);
+        assert_eq!(msg, "下载地址已失效，请重新获取");
         assert!(
-            msg.contains("HTTP 404"),
-            "status code stays for retry logic"
+            !msg.contains("HTTP"),
+            "status codes belong in the log, not the row: {}",
+            msg
         );
         assert!(
             !msg.contains("errorcode"),
@@ -1197,14 +1206,14 @@ mod tests {
         // Plain-text bodies are short and useful enough to keep.
         assert_eq!(
             friendly_http_error(500, b"upstream timeout"),
-            "下载服务器暂时不可用（HTTP 500）：upstream timeout"
+            "下载服务器暂时不可用，请稍后重试：upstream timeout"
         );
         // HTML error pages are noise.
         assert_eq!(
             friendly_http_error(403, b"<html><body>denied</body></html>"),
-            "下载被拒绝（HTTP 403），该地址可能需要登录或限制地区"
+            "下载被拒绝，该地址可能需要登录或限制地区"
         );
-        assert_eq!(friendly_http_error(410, b""), "下载地址已失效（HTTP 410）");
+        assert_eq!(friendly_http_error(410, b""), "下载地址已失效，请重新获取");
     }
 
     #[test]

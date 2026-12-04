@@ -14,14 +14,14 @@ use windows::Win32::UI::Shell::{
 };
 
 use crate::app::{
-    AppState, BTN_H, GAP, HIT_SET_ADD, HIT_SET_BACKGROUND, HIT_SET_CONCURRENCY, HIT_SET_DIR,
-    HIT_SET_DIR_RESET, HIT_SET_FIELD, HIT_SET_MOTION, HIT_SET_QUIET, HIT_SET_REMOVE,
-    HIT_SET_SELF_CHECK, HIT_SET_SELF_GET, HIT_SET_THEME, HIT_SET_TOGGLE, NAV_W, PAD, STATUS_H,
-    TOP_H, WM_APP_SELFUPDATE, draw_button, in_rect, post,
+    AppState, BTN_H, FocusHit, GAP, HIT_SET_ACCENT, HIT_SET_ADD, HIT_SET_BACKGROUND,
+    HIT_SET_CONCURRENCY, HIT_SET_DIR, HIT_SET_DIR_RESET, HIT_SET_FIELD, HIT_SET_MOTION,
+    HIT_SET_QUIET, HIT_SET_REMOVE, HIT_SET_SELF_CHECK, HIT_SET_SELF_GET, HIT_SET_THEME,
+    HIT_SET_TOGGLE, NAV_W, PAD, STATUS_H, TOP_H, WM_APP_SELFUPDATE, draw_button, in_rect, post,
 };
 use crate::downloads;
 use crate::gfx;
-use crate::source::{self, MotionStyle, Theme};
+use crate::source::{self, AccentMode, MotionStyle, Theme};
 
 /// Built-in feeds in the order they are listed. The label comes from the
 /// settings file's display name, which is exactly what `disabled` stores.
@@ -34,10 +34,10 @@ const BUILTIN: [(&str, &str); 6] = [
     ("微软商店", source::STORE),
     // Community-moderated packages; the installer always comes from the
     // vendor's own CDN, never from a mirror.
-    ("Chocolatey 社区源", source::CHOCO),
-    // Plain JSON manifests with a vendor URL and a SHA-256 each; the portable
+    ("Chocolatey 软件库", source::CHOCO),
+    // Plain manifests with a vendor URL and a SHA-256 each; the portable
     // ones are downloaded for you rather than installed.
-    ("Scoop 社区清单", source::SCOOP),
+    ("Scoop 软件库", source::SCOOP),
 ];
 
 const HEADER_H: f32 = 30.0;
@@ -56,6 +56,11 @@ const THEME_LABELS: [&str; 3] = ["跟随系统", "浅色", "深色"];
 /// "跟随系统" is the only three-glyph label, so it gets its own width; the
 /// other two share the narrow one used by the concurrency chips.
 const THEME_W: [f32; 3] = [84.0, 64.0, 64.0];
+/// Accent chips sit on their own row under the theme; same widths so the
+/// two columns line up.
+const ACCENT_LABELS: [&str; 2] = ["跟随系统", "品牌蓝"];
+const ACCENT_W: [f32; 2] = [84.0, 72.0];
+const ACCENT_MODES: [AccentMode; 2] = [AccentMode::System, AccentMode::Brand];
 const MOTION_LABELS: [&str; 3] = ["绚丽", "柔和", "减少"];
 const MOTION_W: [f32; 3] = [64.0, 64.0, 64.0];
 const MOTION_STYLES: [MotionStyle; 3] =
@@ -68,6 +73,8 @@ const QUIET_W: [f32; 2] = [64.0, 64.0];
 const _: () = assert!(MOTION_LABELS.len() == MOTION_W.len());
 // A theme chip without a label used to index past the end of the label array.
 const _: () = assert!(THEME_LABELS.len() == THEME_W.len());
+const _: () = assert!(ACCENT_LABELS.len() == ACCENT_W.len());
+const _: () = assert!(ACCENT_MODES.len() == ACCENT_W.len());
 
 struct Layout {
     x0: f32,
@@ -85,6 +92,7 @@ struct Layout {
     dir_reset: D2D_RECT_F,
     conc_chips: Vec<D2D_RECT_F>,
     theme_chips: Vec<D2D_RECT_F>,
+    accent_chips: Vec<D2D_RECT_F>,
     motion_chips: Vec<D2D_RECT_F>,
     background_chips: Vec<D2D_RECT_F>,
     quiet_chips: Vec<D2D_RECT_F>,
@@ -101,6 +109,17 @@ struct Layout {
 
 fn chip(x: f32, y: f32, w: f32) -> D2D_RECT_F {
     gfx::rect(x, y, x + w, y + 30.0)
+}
+
+/// Chip index → theme, kept as one function so the painter and the click
+/// handler cannot drift apart (index 1 once fell through to System, which made
+/// the 浅色 chip a no-op on a dark desktop).
+fn theme_for_chip(i: usize) -> Theme {
+    match i {
+        1 => Theme::Light,
+        2 => Theme::Dark,
+        _ => Theme::System,
+    }
 }
 
 fn layout(st: &AppState) -> Layout {
@@ -179,7 +198,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
 
     let dir_header_y = y;
     y += HEADER_H;
-    let dir_card = gfx::rect(x0, y, x1, y + CARD_PAD * 2.0 + ROW * 6.0);
+    let dir_card = gfx::rect(x0, y, x1, y + CARD_PAD * 2.0 + ROW * 7.0);
     let dir_row = gfx::rect(
         x0,
         dir_card.top + CARD_PAD,
@@ -200,7 +219,8 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
     );
     let conc_row = gfx::rect(x0, dir_row.bottom, x1, dir_row.bottom + ROW);
     let theme_row = gfx::rect(x0, conc_row.bottom, x1, conc_row.bottom + ROW);
-    let motion_row = gfx::rect(x0, theme_row.bottom, x1, theme_row.bottom + ROW);
+    let accent_row = gfx::rect(x0, theme_row.bottom, x1, theme_row.bottom + ROW);
+    let motion_row = gfx::rect(x0, accent_row.bottom, x1, accent_row.bottom + ROW);
     let background_row = gfx::rect(x0, motion_row.bottom, x1, motion_row.bottom + ROW);
     let quiet_row = gfx::rect(x0, background_row.bottom, x1, background_row.bottom + ROW);
     let chip_y = conc_row.top + (ROW - 30.0) * 0.5;
@@ -223,6 +243,15 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
         .iter()
         .map(|w| {
             let r = chip(chip_x, chip_y.max(theme_row.top + 12.0), *w);
+            chip_x = r.right + 8.0;
+            r
+        })
+        .collect();
+    let mut chip_x = control_left(&accent_row);
+    let accent_chips: Vec<D2D_RECT_F> = ACCENT_W
+        .iter()
+        .map(|w| {
+            let r = chip(chip_x, chip_y.max(accent_row.top + 12.0), *w);
             chip_x = r.right + 8.0;
             r
         })
@@ -287,6 +316,7 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
         dir_reset,
         conc_chips,
         theme_chips,
+        accent_chips,
         motion_chips,
         background_chips,
         quiet_chips,
@@ -310,69 +340,52 @@ pub(crate) fn max_scroll(st: &AppState, _h: f32) -> i32 {
     (total - visible).max(0.0) as i32
 }
 
-pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> {
+pub(crate) fn focus_targets(st: &AppState) -> Vec<FocusHit> {
     let l = layout(st);
+    let mut out = Vec::with_capacity(32);
     for (i, r) in l.toggle_rows.iter().enumerate() {
-        if in_rect(x, y, *r) {
-            return Some((HIT_SET_TOGGLE, i));
-        }
+        out.push(FocusHit::new(*r, HIT_SET_TOGGLE, i));
     }
-    if in_rect(x, y, l.add_name) {
-        return Some((HIT_SET_FIELD, 0));
-    }
-    if in_rect(x, y, l.add_url) {
-        return Some((HIT_SET_FIELD, 1));
-    }
-    if in_rect(x, y, l.add_btn) {
-        return Some((HIT_SET_ADD, 0));
-    }
+    out.push(FocusHit::new(l.add_name, HIT_SET_FIELD, 0));
+    out.push(FocusHit::new(l.add_url, HIT_SET_FIELD, 1));
+    out.push(FocusHit::new(l.add_btn, HIT_SET_ADD, 0));
     for (i, r) in l.custom_remove.iter().enumerate() {
-        if in_rect(x, y, *r) {
-            return Some((HIT_SET_REMOVE, i));
-        }
+        out.push(FocusHit::new(*r, HIT_SET_REMOVE, i));
     }
-    if in_rect(x, y, l.dir_btn) {
-        return Some((HIT_SET_DIR, 0));
-    }
-    if in_rect(x, y, l.dir_reset) {
-        return Some((HIT_SET_DIR_RESET, 0));
-    }
+    out.push(FocusHit::new(l.dir_btn, HIT_SET_DIR, 0));
+    out.push(FocusHit::new(l.dir_reset, HIT_SET_DIR_RESET, 0));
     for (i, r) in l.conc_chips.iter().enumerate() {
-        // The renderer already guards this lookup; hit testing must too, or a
-        // future extra chip would index out of bounds in an abort build.
-        if in_rect(x, y, *r)
-            && let Some(&v) = CONCURRENCY.get(i)
-        {
-            return Some((HIT_SET_CONCURRENCY, v));
+        if let Some(&v) = CONCURRENCY.get(i) {
+            out.push(FocusHit::new(*r, HIT_SET_CONCURRENCY, v));
         }
     }
     for (i, r) in l.theme_chips.iter().enumerate() {
-        if in_rect(x, y, *r) {
-            return Some((HIT_SET_THEME, i));
-        }
+        out.push(FocusHit::new(*r, HIT_SET_THEME, i));
+    }
+    for (i, r) in l.accent_chips.iter().enumerate() {
+        out.push(FocusHit::new(*r, HIT_SET_ACCENT, i));
     }
     for (i, r) in l.motion_chips.iter().enumerate() {
-        if in_rect(x, y, *r) {
-            return Some((HIT_SET_MOTION, i));
-        }
+        out.push(FocusHit::new(*r, HIT_SET_MOTION, i));
     }
     for (i, r) in l.background_chips.iter().enumerate() {
-        if in_rect(x, y, *r) {
-            return Some((HIT_SET_BACKGROUND, i));
-        }
+        out.push(FocusHit::new(*r, HIT_SET_BACKGROUND, i));
     }
     for (i, r) in l.quiet_chips.iter().enumerate() {
-        if in_rect(x, y, *r) {
-            return Some((HIT_SET_QUIET, i));
-        }
+        out.push(FocusHit::new(*r, HIT_SET_QUIET, i));
     }
-    if in_rect(x, y, l.about_check) {
-        return Some((HIT_SET_SELF_CHECK, 0));
+    out.push(FocusHit::new(l.about_check, HIT_SET_SELF_CHECK, 0));
+    if st.self_update.is_some() {
+        out.push(FocusHit::new(l.about_get, HIT_SET_SELF_GET, 0));
     }
-    if in_rect(x, y, l.about_get) && st.self_update.is_some() {
-        return Some((HIT_SET_SELF_GET, 0));
-    }
-    None
+    out
+}
+
+pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> {
+    focus_targets(st)
+        .into_iter()
+        .find(|f| in_rect(x, y, f.rect))
+        .map(|f| f.target)
 }
 
 /// Every widget id this page answers to. `hit_targets` may only return these,
@@ -380,7 +393,7 @@ pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> 
 /// instead of falling through to the shared handlers. They used to be a
 /// contiguous id range, which silently orphaned every id added after it — the
 /// motion and background chips were drawn, hovered, and then dropped.
-pub(crate) const WIDGET_KINDS: [u8; 13] = [
+pub(crate) const WIDGET_KINDS: [u8; 14] = [
     HIT_SET_TOGGLE,
     HIT_SET_FIELD,
     HIT_SET_ADD,
@@ -389,6 +402,7 @@ pub(crate) const WIDGET_KINDS: [u8; 13] = [
     HIT_SET_DIR_RESET,
     HIT_SET_CONCURRENCY,
     HIT_SET_THEME,
+    HIT_SET_ACCENT,
     HIT_SET_MOTION,
     HIT_SET_BACKGROUND,
     HIT_SET_QUIET,
@@ -421,7 +435,7 @@ fn persist(st: &mut AppState) {
 /// Load the catalog again so a source change is visible immediately instead of
 /// on the next launch. Only called after the source list itself changed.
 fn reload_catalog(st: &mut AppState) {
-    st.status = "设置已保存  ·  正在重新聚合软件源…".into();
+    st.status = "设置已保存  ·  正在重新加载软件源…".into();
     crate::app::start_load(st.hwnd_usize());
 }
 
@@ -430,7 +444,7 @@ pub(crate) fn commit_custom(st: &mut AppState) {
     let name = String::from_utf16_lossy(&st.src_name).trim().to_string();
     let url = String::from_utf16_lossy(&st.src_url).trim().to_string();
     if name.is_empty() || url.is_empty() {
-        st.status = "请填写源名称和 JSON 地址".into();
+        st.status = "请填写名称和目录地址".into();
         st.invalidate();
         return;
     }
@@ -446,7 +460,7 @@ pub(crate) fn commit_custom(st: &mut AppState) {
         return;
     }
     if st.settings.custom.len() >= 8 {
-        st.status = "自定义源最多 8 个".into();
+        st.status = "自定义来源最多 8 个".into();
         st.invalidate();
         return;
     }
@@ -495,7 +509,7 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
                 let removed = st.settings.custom.remove(idx);
                 persist(st);
                 reload_catalog(st);
-                st.status = format!("已移除自定义源「{}」", removed.name);
+                st.status = format!("已移除自定义来源「{}」", removed.name);
             }
         }
         HIT_SET_DIR => {
@@ -573,12 +587,32 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             st.invalidate();
         }
         HIT_SET_THEME => {
-            st.settings.theme = match idx {
-                2 => Theme::Dark,
-                _ => Theme::System,
-            };
+            // Order matches THEME_LABELS: 跟随系统 / 浅色 / 深色. Index 1 used
+            // to fall through to System, so "浅色" did nothing on a dark PC.
+            st.settings.theme = theme_for_chip(idx);
             st.apply_theme();
             persist(st);
+            st.status = match st.settings.theme {
+                Theme::System => "主题已跟随 Windows".into(),
+                Theme::Light => "主题已设为浅色".into(),
+                Theme::Dark => "主题已设为深色".into(),
+            };
+            st.invalidate();
+        }
+        HIT_SET_ACCENT => {
+            let Some(mode) = ACCENT_MODES.get(idx).copied() else {
+                return;
+            };
+            if st.settings.accent == mode {
+                return;
+            }
+            st.settings.accent = mode;
+            st.apply_theme();
+            persist(st);
+            st.status = match mode {
+                AccentMode::System => "强调色已跟随 Windows 主题色".into(),
+                AccentMode::Brand => "强调色已固定为品牌蓝".into(),
+            };
             st.invalidate();
         }
         HIT_SET_SELF_CHECK => st.check_self_update(),
@@ -689,7 +723,7 @@ impl AppState {
 
         // --- source toggles ---------------------------------------------------
         self.gfx.text(
-            "内容源",
+            "软件来源",
             gfx::rect(x0, l.src_header_y, l.x1, l.src_header_y + 26.0),
             12,
             true,
@@ -748,7 +782,7 @@ impl AppState {
 
         // --- custom sources ---------------------------------------------------
         self.gfx.text(
-            "自定义源",
+            "自定义来源",
             gfx::rect(x0, l.custom_header_y, l.x1, l.custom_header_y + 26.0),
             12,
             true,
@@ -764,7 +798,7 @@ impl AppState {
         );
         self.draw_field(
             l.add_url,
-            "JSON 地址",
+            "目录地址",
             &self.src_url.clone(),
             self.field == Some(crate::app::Field::SourceUrl),
         );
@@ -779,7 +813,7 @@ impl AppState {
         );
         if self.settings.custom.is_empty() {
             self.gfx.text(
-                "可选：填写返回联想目录格式 JSON 的地址，添加后与内置源一起聚合",
+                "填写一个应用目录的网址，添加后会出现在软件来源列表里",
                 gfx::rect(
                     l.custom_card.left + INSET,
                     l.custom_card.bottom - 30.0,
@@ -971,12 +1005,7 @@ impl AppState {
         // Exactly three chips, paired with their labels by the iterator so the
         // slot count and the label array can never drift apart again.
         for (i, (r, label)) in l.theme_chips.iter().zip(THEME_LABELS).enumerate() {
-            let on = self.settings.theme
-                == match i {
-                    1 => Theme::Light,
-                    2 => Theme::Dark,
-                    _ => Theme::System,
-                };
+            let on = self.settings.theme == theme_for_chip(i);
             let hot = self.hover == Some((HIT_SET_THEME, i));
             self.gfx.round(
                 *r,
@@ -993,7 +1022,76 @@ impl AppState {
                 .center_text(label, *r, 11, on, if on { p.on_accent } else { p.text });
         }
 
-        let motion_row = gfx::rect(x0, theme_row.bottom, l.x1, theme_row.bottom + ROW);
+        let accent_row = gfx::rect(x0, theme_row.bottom, l.x1, theme_row.bottom + ROW);
+        self.gfx.line(
+            accent_row.left,
+            accent_row.top,
+            accent_row.right,
+            accent_row.top,
+            p.border,
+            0.6,
+        );
+        self.gfx.text(
+            "强调色",
+            gfx::rect(
+                accent_row.left + INSET,
+                accent_row.top,
+                accent_row.left + INSET + LABEL_W,
+                accent_row.bottom,
+            ),
+            12,
+            true,
+            p.text,
+        );
+        for (i, (r, label)) in l.accent_chips.iter().zip(ACCENT_LABELS).enumerate() {
+            let on = self.settings.accent == ACCENT_MODES[i];
+            let hot = self.hover == Some((HIT_SET_ACCENT, i));
+            self.gfx.round(
+                *r,
+                9.0,
+                if on {
+                    p.accent
+                } else if hot {
+                    p.hover
+                } else {
+                    p.subtle
+                },
+            );
+            self.gfx
+                .center_text(label, *r, 11, on, if on { p.on_accent } else { p.text });
+        }
+        // A live swatch makes the difference between the two choices obvious
+        // without opening Windows Settings.
+        let swatch = l.accent_chips.last().unwrap().right + 16.0;
+        self.gfx.round(
+            gfx::rect(
+                swatch,
+                accent_row.top + (ROW - 18.0) * 0.5,
+                swatch + 18.0,
+                accent_row.top + (ROW + 18.0) * 0.5,
+            ),
+            9.0,
+            p.accent,
+        );
+        let accent_hint = if self.settings.accent == AccentMode::System {
+            "随 Windows 个性化设置与壁纸自动变化"
+        } else {
+            "始终使用 AllStore 品牌蓝"
+        };
+        self.gfx.text(
+            accent_hint,
+            gfx::rect(
+                swatch + 30.0,
+                accent_row.top,
+                l.x1 - INSET,
+                accent_row.bottom,
+            ),
+            11,
+            false,
+            p.sub,
+        );
+
+        let motion_row = gfx::rect(x0, accent_row.bottom, l.x1, accent_row.bottom + ROW);
         self.gfx.line(
             motion_row.left,
             motion_row.top,
@@ -1342,14 +1440,29 @@ mod tests {
             .theme_chips
             .iter()
             .chain(l.conc_chips.iter())
+            .chain(l.accent_chips.iter())
             .chain(l.motion_chips.iter())
         {
             assert!(r.right <= l.dir_card.right - INSET);
+        }
+        assert_eq!(l.accent_chips.len(), ACCENT_LABELS.len());
+        for pair in l.accent_chips.windows(2) {
+            assert!(pair[0].right < pair[1].left);
         }
         assert_eq!(l.motion_chips.len(), MOTION_LABELS.len());
         for pair in l.motion_chips.windows(2) {
             assert!(pair[0].right < pair[1].left);
         }
+    }
+
+    #[test]
+    fn theme_chips_map_to_their_labels_in_order() {
+        // Regression: chip 1 (浅色) used to fall through to System, so clicking
+        // it on a dark desktop changed nothing. The list is the contract.
+        assert_eq!(THEME_LABELS, ["跟随系统", "浅色", "深色"]);
+        assert_eq!(theme_for_chip(0), Theme::System);
+        assert_eq!(theme_for_chip(1), Theme::Light);
+        assert_eq!(theme_for_chip(2), Theme::Dark);
     }
 
     #[test]
@@ -1402,6 +1515,7 @@ mod tests {
         let column = l.dir_card.left + INSET + LABEL_W + COL_GAP;
         assert_eq!(l.conc_chips[0].left, column);
         assert_eq!(l.theme_chips[0].left, column);
+        assert_eq!(l.accent_chips[0].left, column);
         assert_eq!(l.motion_chips[0].left, column);
     }
 
@@ -1428,6 +1542,7 @@ mod tests {
         for kind in [
             HIT_SET_CONCURRENCY,
             HIT_SET_THEME,
+            HIT_SET_ACCENT,
             HIT_SET_MOTION,
             HIT_SET_BACKGROUND,
             HIT_SET_QUIET,

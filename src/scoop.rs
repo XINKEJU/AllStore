@@ -41,14 +41,30 @@ struct Parsed {
     portable: bool,
     intro: Option<String>,
     category: &'static str,
+    homepage: Option<String>,
+}
+
+/// A manifest's `homepage` is the vendor's site; `/favicon.ico` is the one icon
+/// every site is expected to serve. The icon pipeline already caches failures,
+/// so a site without one falls back to the monogram and is never asked twice.
+fn favicon(homepage: &str) -> Option<String> {
+    let rest = homepage
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(homepage);
+    let host = rest.split('/').next()?.trim();
+    if host.is_empty() || !host.contains('.') || host.contains(' ') {
+        return None;
+    }
+    Some(format!("https://{host}/favicon.ico"))
 }
 
 /// 清单解析结果转成一张卡片。
 fn row(p: Parsed) -> App {
     let kind = if p.portable { "便携包" } else { "安装包" };
     let desc = match p.intro.as_deref() {
-        Some(i) if !i.is_empty() => format!("Scoop {kind} · {i}"),
-        _ => format!("Scoop 社区清单 · {kind}"),
+        Some(i) if !i.is_empty() => format!("{kind} · {i}"),
+        _ => format!("开源软件 · {kind}"),
     };
     App {
         // 前缀让 id 跨源唯一，也说明这个地址来自 Scoop 清单而非门户目录。
@@ -60,8 +76,9 @@ fn row(p: Parsed) -> App {
         size: None,
         downloads: None,
         score: None,
-        // 清单不带图标；卡片退回字母块，凑不到图标也不值得为它多打一个请求。
-        logo: None,
+        // 清单不带图标。官网首页的 favicon 是唯一能推断出来的官方图标；
+        // 没有 homepage 的条目仍回退到按名称配色的字标。
+        logo: p.homepage.as_deref().and_then(favicon),
         dl_a: Some(p.url),
         dl_b: None,
         is_advert: None,
@@ -130,6 +147,11 @@ fn parse(name: &str, json: &str) -> Option<Parsed> {
     };
 
     let hay = format!("{name} {}", intro.as_deref().unwrap_or(""));
+    let homepage = v.get("homepage").and_then(single).or_else(|| {
+        v.get("homepage")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
     Some(Parsed {
         name: name.to_string(),
         version,
@@ -138,6 +160,7 @@ fn parse(name: &str, json: &str) -> Option<Parsed> {
         intro,
         category: crate::classify::category(&hay),
         url,
+        homepage,
     })
 }
 
@@ -288,9 +311,31 @@ fn save_cache(apps: &[App]) {
     }
 }
 
+/// Older snapshots baked the package manager's name into the card subtitle,
+/// which meant nothing to someone who just wants the app. Strip it on the way
+/// out of the cache so an update is not required to fix the label.
+fn plain(mut apps: Vec<App>) -> Vec<App> {
+    for a in &mut apps {
+        if let Some(d) = &mut a.desc {
+            for (from, to) in [
+                ("Scoop 安装包 · ", "安装包 · "),
+                ("Scoop 便携包 · ", "便携包 · "),
+            ] {
+                if let Some(rest) = d.strip_prefix(from) {
+                    *d = format!("{to}{rest}");
+                    break;
+                }
+            }
+        }
+    }
+    apps
+}
+
 /// 已上架的行。冷启动返回空，由 [`refresh`] 在后台补上。
 pub fn cached() -> Vec<App> {
-    load_cache().map(|(_, apps)| apps).unwrap_or_default()
+    load_cache()
+        .map(|(_, apps)| plain(apps))
+        .unwrap_or_default()
 }
 
 /// 缓存是否还在有效期内。过期后仍然用旧行铺第一屏，只是会顺手重取。
@@ -317,6 +362,24 @@ mod tests {
 
     fn manifest(extra: &str) -> String {
         format!("{{\"version\": \"1.0\", \"description\": \"A tool\", {extra}}}")
+    }
+
+    #[test]
+    fn a_manifest_homepage_supplies_the_icon() {
+        let json = manifest(
+            "\"url\": \"https://example.org/tool-1.0-x64.msi\", \
+             \"homepage\": \"https://tool.example.org/docs/\", \
+             \"hash\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+        );
+        let p = parse("tool", &json).expect("installable");
+        assert_eq!(
+            p.homepage.as_deref(),
+            Some("https://tool.example.org/docs/")
+        );
+        assert_eq!(
+            row(p).logo.as_deref(),
+            Some("https://tool.example.org/favicon.ico")
+        );
     }
 
     #[test]

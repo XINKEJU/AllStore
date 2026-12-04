@@ -15,7 +15,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::core::{Interface, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Color(pub f32, pub f32, pub f32, pub f32);
 
 impl Color {
@@ -57,7 +57,7 @@ pub(crate) fn quantize_channel(v: f32) -> f32 {
 }
 
 impl Palette {
-    fn all(self) -> [Color; 17] {
+    fn all(self) -> [Color; 19] {
         [
             self.bg,
             self.panel,
@@ -72,6 +72,8 @@ impl Palette {
             self.accent_soft,
             self.subtle,
             self.danger,
+            self.success,
+            self.warning,
             self.net,
             self.disk,
             self.net_line,
@@ -84,6 +86,12 @@ impl Palette {
 pub struct Palette {
     pub bg: Color,
     pub panel: Color,
+    /// The navigation pane sits one step above the page background, so the
+    /// sidebar, the content and the cards read as three planes instead of one
+    /// flat neutral field.
+    pub sidebar: Color,
+    /// Inset surfaces (search field, status strip) sit one step below `bg`.
+    pub well: Color,
     pub card: Color,
     pub hover: Color,
     pub text: Color,
@@ -95,6 +103,11 @@ pub struct Palette {
     pub border: Color,
     pub status: Color,
     pub danger: Color,
+    /// Positive terminal states ("已是最新", "已下载") and "needs attention"
+    /// states ("有新版本"): semantic colours so a row no longer says both
+    /// things in the same accent blue.
+    pub success: Color,
+    pub warning: Color,
     /// Transfer graph: translucent bars for each instantaneous sample and
     /// solid lines for the smoothed trend. Network = blue, disk = teal.
     pub net: Color,
@@ -103,11 +116,76 @@ pub struct Palette {
     pub disk_line: Color,
 }
 
+/// Near-black and white, the two inks a coloured fill can carry. The dark
+/// palette uses the same near-black WinUI puts on its accent buttons.
+const INK: Color = Color(0.098, 0.106, 0.129, 1.0);
+const PAPER: Color = Color(1.0, 1.0, 1.0, 1.0);
+
+fn luminance(c: Color) -> f32 {
+    let ch = |v: f32| {
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * ch(c.0) + 0.7152 * ch(c.1) + 0.0722 * ch(c.2)
+}
+
+fn contrast(a: Color, b: Color) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    let (hi, lo) = if x > y { (x, y) } else { (y, x) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// The text colour with the better contrast on `fill`.
+fn ink_on(fill: Color) -> Color {
+    if contrast(INK, fill) >= contrast(PAPER, fill) {
+        INK
+    } else {
+        PAPER
+    }
+}
+
+/// Fit a user-chosen Windows accent into this palette.
+///
+/// Windows lets the user pick anything from near-black to pale yellow, and
+/// takes the "automatic" choice from the wallpaper. Used raw, such a colour
+/// either vanishes into the page (it is also the colour of body icons and
+/// link-like labels) or leaves the button label unreadable. So the fill is
+/// nudged toward white on the dark palette and toward black on the light one
+/// until it stands off the background and carries legible text. The loop only
+/// ever moves in the direction that improves both measures, so a colour that
+/// already works is returned untouched.
+fn fit_accent(base: Color, bg: Color, dark: bool) -> Color {
+    let mut a = Color(
+        base.0.clamp(0.0, 1.0),
+        base.1.clamp(0.0, 1.0),
+        base.2.clamp(0.0, 1.0),
+        1.0,
+    );
+    let floor = if dark { 2.0 } else { 3.0 };
+    let toward = if dark {
+        PAPER
+    } else {
+        Color(0.0, 0.0, 0.0, 1.0)
+    };
+    for _ in 0..12 {
+        if contrast(a, bg) >= floor && contrast(ink_on(a), a) >= 4.5 {
+            break;
+        }
+        a = a.mix(toward, 0.10);
+    }
+    a
+}
+
 pub fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
             bg: Color(0.098, 0.106, 0.129, 1.0),
             panel: Color(0.137, 0.149, 0.176, 1.0),
+            sidebar: Color(0.122, 0.133, 0.158, 1.0),
+            well: Color(0.071, 0.078, 0.098, 1.0),
             card: Color(0.169, 0.184, 0.216, 1.0),
             hover: Color(0.216, 0.243, 0.298, 1.0),
             text: Color(0.961, 0.969, 0.980, 1.0),
@@ -122,6 +200,8 @@ pub fn palette(dark: bool) -> Palette {
             border: Color(0.243, 0.267, 0.310, 1.0),
             status: Color(0.118, 0.129, 0.157, 1.0),
             danger: Color(0.976, 0.447, 0.447, 1.0),
+            success: Color(0.290, 0.870, 0.502, 1.0),
+            warning: Color(0.984, 0.749, 0.141, 1.0),
             net: Color(0.353, 0.604, 1.0, 0.46),
             disk: Color(0.290, 0.855, 0.710, 0.34),
             net_line: Color(0.529, 0.741, 1.0, 1.0),
@@ -131,6 +211,8 @@ pub fn palette(dark: bool) -> Palette {
         Palette {
             bg: Color(0.957, 0.965, 0.976, 1.0),
             panel: Color(0.992, 0.996, 1.0, 1.0),
+            sidebar: Color(0.976, 0.984, 0.992, 1.0),
+            well: Color(0.941, 0.949, 0.961, 1.0),
             card: Color(1.0, 1.0, 1.0, 1.0),
             hover: Color(0.929, 0.953, 0.992, 1.0),
             text: Color(0.094, 0.114, 0.149, 1.0),
@@ -142,11 +224,86 @@ pub fn palette(dark: bool) -> Palette {
             border: Color(0.886, 0.906, 0.933, 1.0),
             status: Color(0.933, 0.949, 0.969, 1.0),
             danger: Color(0.843, 0.196, 0.224, 1.0),
+            success: Color(0.055, 0.478, 0.235, 1.0),
+            warning: Color(0.706, 0.325, 0.035, 1.0),
             net: Color(0.145, 0.388, 0.898, 0.42),
             disk: Color(0.055, 0.647, 0.545, 0.34),
             net_line: Color(0.098, 0.298, 0.780, 1.0),
             disk_line: Color(0.020, 0.478, 0.404, 1.0),
         }
+    }
+}
+
+/// The palette, optionally tinted by the Windows personalisation colour.
+/// `None` keeps the AllStore blue (the brand choice, and the fallback when the
+/// registry value is missing or unreadable).
+///
+/// `high_contrast` replaces every surface with the system colour set. Windows'
+/// accessibility mode is not "a darker theme": the user picked exact
+/// foreground/background/highlight colours because they need them, so
+/// honouring the accent would be worse than ignoring it.
+pub fn palette_with(dark: bool, accent: Option<Color>, high_contrast: bool) -> Palette {
+    if high_contrast {
+        return palette_high_contrast();
+    }
+    let mut p = palette(dark);
+    let Some(base) = accent else {
+        return p;
+    };
+    let a = fit_accent(base, p.bg, dark);
+    p.accent = a;
+    p.on_accent = ink_on(a);
+    // A tinted surface for tiles and hero panels: the accent mixed into the
+    // card rather than a second hard-coded blue.
+    p.accent_soft = p.card.mix(a, if dark { 0.22 } else { 0.12 });
+    // The transfer graph keeps the accent for the network series; the disk
+    // series stays teal so the two remain distinguishable.
+    p.net = a.with_alpha(0.42);
+    p.net_line = if dark { a.mix(PAPER, 0.35) } else { a };
+    p
+}
+
+/// Windows' own colour set (`SPI_GETHIGHCONTRAST` / `GetSysColor`). Every
+/// label uses window text; nothing is greyed out, because "disabled looking"
+/// and "secondary" are the first things to disappear in this mode.
+fn palette_high_contrast() -> Palette {
+    use windows::Win32::Graphics::Gdi::*;
+    fn sys(index: SYS_COLOR_INDEX) -> Color {
+        let v = unsafe { GetSysColor(index) };
+        Color(
+            ((v >> 16) & 0xFF) as f32 / 255.0,
+            ((v >> 8) & 0xFF) as f32 / 255.0,
+            (v & 0xFF) as f32 / 255.0,
+            1.0,
+        )
+    }
+    let bg = sys(COLOR_WINDOW);
+    let text = sys(COLOR_WINDOWTEXT);
+    let face = sys(COLOR_BTNFACE);
+    let accent = sys(COLOR_HIGHLIGHT);
+    let on_accent = sys(COLOR_HIGHLIGHTTEXT);
+    Palette {
+        bg,
+        panel: face,
+        sidebar: bg,
+        well: bg,
+        card: bg,
+        hover: face,
+        text,
+        sub: text,
+        accent,
+        accent_soft: face,
+        subtle: face,
+        on_accent,
+        border: text,
+        status: face,
+        danger: text,
+        success: text,
+        warning: text,
+        net: accent.with_alpha(0.55),
+        disk: accent.with_alpha(0.35),
+        net_line: accent,
+        disk_line: accent,
     }
 }
 
@@ -252,6 +409,12 @@ pub struct Gfx {
     pub phys_w: u32,
     pub phys_h: u32,
     dark: bool,
+    /// The personalisation colour currently mixed into the palette. `None`
+    /// means the brand blue; kept so a D3D device reset can rebuild the same
+    /// brushes without another registry read.
+    accent: Option<Color>,
+    /// Windows high-contrast mode swaps the palette for the system colours.
+    high_contrast: bool,
     /// Set by `recreate()` so the app can re-queue logos after a device loss.
     device_reset: bool,
 }
@@ -323,6 +486,8 @@ impl Gfx {
                 phys_w: width,
                 phys_h: height,
                 dark,
+                accent: None,
+                high_contrast: false,
                 device_reset: false,
             })
         }
@@ -352,7 +517,7 @@ impl Gfx {
             self.rt.SetDpi(dpi_x, dpi_y);
             self.rt.GetDpi(&mut dpi_x, &mut dpi_y);
             self.scale = if dpi_x > 1.0 { dpi_x / 96.0 } else { 1.0 };
-            self.pal = palette(self.dark);
+            self.pal = palette_with(self.dark, self.accent, self.high_contrast);
             self.brushes.borrow_mut().clear();
             for c in self.pal.all() {
                 if let Ok(b) = self.rt.CreateSolidColorBrush(&c.d2(), None) {
@@ -415,18 +580,23 @@ impl Gfx {
         icon_cap_for(self.scale)
     }
 
-    pub fn is_dark(&self) -> bool {
-        self.dark
-    }
-
-    /// Swap palettes when Windows switches between light and dark mode. The
-    /// render target stays alive; only the cached solid brushes are rebuilt.
-    pub fn set_dark(&mut self, dark: bool) {
-        if self.dark == dark {
-            return;
+    /// Swap palettes when Windows switches light/dark mode or the user picks
+    /// another personalisation colour. The render target stays alive; only the
+    /// cached solid brushes and gradients are rebuilt. Returns whether anything
+    /// actually changed, so a settings broadcast that leaves both alone does
+    /// not force a repaint.
+    pub fn set_theme(&mut self, dark: bool, accent: Option<Color>, high_contrast: bool) -> bool {
+        let pal = palette_with(dark, accent, high_contrast);
+        if self.dark == dark
+            && self.high_contrast == high_contrast
+            && self.accent.map(|c| c.key()) == accent.map(|c| c.key())
+        {
+            return false;
         }
         self.dark = dark;
-        self.pal = palette(dark);
+        self.accent = accent;
+        self.high_contrast = high_contrast;
+        self.pal = pal;
         self.brushes.borrow_mut().clear();
         self.gradients.borrow_mut().clear();
         let mut map = self.brushes.borrow_mut();
@@ -437,6 +607,7 @@ impl Gfx {
                 }
             }
         }
+        true
     }
 
     /// Brush for an arbitrary colour. Palette colours are pre-seeded, anything
@@ -1172,6 +1343,72 @@ pub fn system_dark() -> bool {
     }
 }
 
+/// The user's Windows accent colour, as stored by the personalisation page.
+///
+/// `HKCU\Software\Microsoft\Windows\DWM\AccentColor` is a DWORD in `0xAABBGGRR`
+/// order — the blue channel sits in the low byte, not the high one. Windows
+/// rewrites it both for a hand-picked colour and for "automatic" (wallpaper)
+/// accents, and broadcasts `WM_SETTINGCHANGE` afterwards, which is what lets
+/// the window follow live. `None` means the value is absent or all-zero, and
+/// the caller keeps the brand blue.
+pub fn system_accent() -> Option<Color> {
+    use windows::Win32::System::Registry::*;
+    use windows::core::HSTRING;
+    unsafe {
+        let mut key = HKEY::default();
+        let sub = HSTRING::from(r"SOFTWARE\Microsoft\Windows\DWM");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &sub, None, KEY_READ, &mut key).is_err() {
+            return None;
+        }
+        let name = HSTRING::from("AccentColor");
+        let mut data: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let mut kind = REG_VALUE_TYPE(0);
+        let r = RegQueryValueExW(
+            key,
+            &name,
+            None,
+            Some(&mut kind),
+            Some(&mut data as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(key);
+        if r.is_err() || size < 4 || data == 0 {
+            return None;
+        }
+        Some(Color(
+            (data & 0xFF) as f32 / 255.0,
+            ((data >> 8) & 0xFF) as f32 / 255.0,
+            ((data >> 16) & 0xFF) as f32 / 255.0,
+            1.0,
+        ))
+    }
+}
+
+/// Is Windows running a high-contrast theme right now?
+///
+/// `SystemParametersInfoW(SPI_GETHIGHCONTRAST, …)` is the documented switch;
+/// the registry's `HighContrast` values are a cache of the same setting and
+/// can lag behind the accessibility dialog.
+pub fn system_high_contrast() -> bool {
+    use windows::Win32::UI::Accessibility::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let mut hc = HIGHCONTRASTW {
+            cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+            ..Default::default()
+        };
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some(&mut hc as *mut HIGHCONTRASTW as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && hc.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,23 +1428,6 @@ mod tests {
         }
         assert_eq!(icon_cap_for(0.5), 48);
         assert_eq!(icon_cap_for(9.0), 256);
-    }
-
-    fn luminance(c: Color) -> f32 {
-        let ch = |v: f32| {
-            if v <= 0.03928 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * ch(c.0) + 0.7152 * ch(c.1) + 0.0722 * ch(c.2)
-    }
-
-    fn contrast(a: Color, b: Color) -> f32 {
-        let (x, y) = (luminance(a), luminance(b));
-        let (hi, lo) = if x > y { (x, y) } else { (y, x) };
-        (hi + 0.05) / (lo + 0.05)
     }
 
     #[test]
@@ -1239,5 +1459,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The Windows accent picker accepts anything, including white, black and
+    /// fluorescent yellow. Whatever it sends back must still leave the label
+    /// readable and the fill visible against the page.
+    #[test]
+    fn arbitrary_windows_accents_stay_legible() {
+        let picks = [
+            Color(0.0, 0.47, 0.83, 1.0), // the Windows default blue
+            Color(1.0, 0.0, 1.0, 1.0),   // magenta
+            Color(1.0, 0.84, 0.0, 1.0),  // gold
+            Color(0.0, 0.0, 0.0, 1.0),   // black
+            Color(1.0, 1.0, 1.0, 1.0),   // white
+        ];
+        for dark in [false, true] {
+            for pick in picks {
+                let p = palette_with(dark, Some(pick), false);
+                let ink = contrast(p.on_accent, p.accent);
+                assert!(
+                    ink >= 4.5,
+                    "on_accent/accent for {pick:?} dark={dark} is {ink:.2}:1"
+                );
+                let fill = contrast(p.accent, p.bg);
+                assert!(
+                    fill >= 1.9,
+                    "accent/bg for {pick:?} dark={dark} is {fill:.2}:1"
+                );
+            }
+        }
+    }
+
+    /// High contrast is not a theme: every surface comes from the system set,
+    /// and secondary text is not greyed out.
+    #[test]
+    fn high_contrast_ignores_the_brand_palette() {
+        let p = palette_with(true, Some(Color(1.0, 0.0, 0.0, 1.0)), true);
+        assert_eq!(p.sub.key(), p.text.key());
+        assert_eq!(p.border.key(), p.text.key());
+        assert_eq!(p.accent_soft.key(), p.subtle.key());
+        assert_eq!(p.danger.key(), p.text.key());
+    }
+
+    /// A colour that already works is not nudged: the default blue in the
+    /// light palette must come back unchanged, so "跟随系统" on a stock
+    /// Windows install looks exactly like the brand blue did.
+    #[test]
+    fn a_fitting_accent_is_left_alone() {
+        let pick = Color(0.145, 0.388, 0.898, 1.0);
+        let p = palette_with(false, Some(pick), false);
+        assert_eq!(p.accent.key(), pick.key());
+    }
+
+    /// Three neutral planes, ordered by luminance: the content background is
+    /// darkest, the sidebar sits one step above it, and a card is the lightest.
+    /// Without this the page reads as one flat sheet of the same grey.
+    #[test]
+    fn neutrals_step_from_bg_to_sidebar_to_card() {
+        let p = palette(false);
+        assert!(luminance(p.bg) < luminance(p.sidebar));
+        assert!(luminance(p.sidebar) < luminance(p.card));
+        assert!(luminance(p.well) < luminance(p.bg));
+
+        let d = palette(true);
+        assert!(luminance(d.bg) < luminance(d.sidebar));
+        assert!(luminance(d.sidebar) < luminance(d.card));
+        assert!(luminance(d.well) < luminance(d.bg));
     }
 }

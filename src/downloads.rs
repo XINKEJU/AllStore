@@ -16,9 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::app::{
-    AppState, GAP, HIT_DL_CANCEL, HIT_DL_CLEAR, HIT_DL_INSTALL, HIT_DL_OPEN, HIT_DL_PAUSE,
-    HIT_DL_REMOVE, HIT_DL_RETRY, NAV_W, PAD, Payload, STATUS_H, TOP_H, WM_APP_DL_DONE,
-    WM_APP_DL_PROGRESS, WM_APP_FALLBACK, WM_APP_INSTALL_DONE, draw_button, in_rect, post,
+    AppState, FocusHit, GAP, HIT_DL_CANCEL, HIT_DL_CLEAR, HIT_DL_INSTALL, HIT_DL_OPEN,
+    HIT_DL_PAUSE, HIT_DL_REMOVE, HIT_DL_RETRY, NAV_W, PAD, Payload, STATUS_H, TOP_H,
+    WM_APP_DL_DONE, WM_APP_DL_PROGRESS, WM_APP_FALLBACK, WM_APP_INSTALL_DONE, draw_button, in_rect,
+    post,
 };
 use crate::gfx::{self, Color, Gfx, Palette};
 use crate::net;
@@ -69,9 +70,17 @@ pub(crate) fn link_retryable(already_failed_over: bool, url: &str, err: &str) ->
     // stops resolving / refuses the connection (Tencent's older objects are
     // mostly the second kind). Local failures — disk full, paused, cancelled —
     // carry none of these markers and must not trigger a source switch.
-    const LINK_DEAD: [&str; 7] = [
+    const LINK_DEAD: [&str; 13] = [
+        // Legacy snapshots restored from the log still carry the old wording.
         "HTTP 4",
         "HTTP 5",
+        // Current UI wording: the status code now lives only in the log.
+        "下载地址已失效",
+        "下载被拒绝",
+        "下载请求被拒绝",
+        "下载服务器暂时不可用",
+        "请求太频繁",
+        "下载失败",
         "无法解析",
         "无法连接",
         "超时",
@@ -1092,10 +1101,7 @@ impl AppState {
                 let _ = std::fs::remove_file(updates_ui::part_path(&t.name, &t.url));
                 let short = path.rsplit(['\\', '/']).next().unwrap_or(&path);
                 self.status = match &done.note {
-                    Some(signer) => format!(
-                        "✓ {} 已下载（来源摘要已过期，已用 {} 的签名核验）",
-                        t.name, signer
-                    ),
+                    Some(signer) => format!("✓ {} 已下载（已核验发布者 {}）", t.name, signer),
                     None => format!("✓ {} 已下载到 Downloads（{}）", t.name, short),
                 };
                 crate::toast::download_done(&t.name, short);
@@ -1623,14 +1629,10 @@ impl AppState {
             let icon = gfx::rect(r.left + 16.0, r.top + 22.0, r.left + 72.0, r.top + 78.0);
             let key = t.logo.as_deref().unwrap_or("");
             if !self.gfx.bitmap(key, icon) {
-                self.gfx.vgradient(
-                    icon,
-                    12.0,
-                    p.accent_soft.mix(Color(1.0, 1.0, 1.0, 1.0), 0.10),
-                    p.accent_soft,
-                );
+                let (tile, ink) = crate::app::monogram_colors(&p, &t.name);
+                self.gfx.round(icon, 12.0, tile);
                 let ch: String = t.name.chars().take(1).collect();
-                self.gfx.center_text(&ch, icon, 22, true, p.accent);
+                self.gfx.center_text(&ch, icon, 22, true, ink);
             }
 
             let tx = r.left + 88.0;
@@ -1663,10 +1665,10 @@ impl AppState {
                 }
                 DlState::Done => (
                     match &t.note {
-                        Some(signer) => format!("已完成  ·  来源摘要过期，已核验 {} 签名", signer),
+                        Some(signer) => format!("已完成  ·  已核验发布者 {}", signer),
                         None => format!("已完成  ·  {}", fmt_size(t.done.max(t.total))),
                     },
-                    p.accent,
+                    p.success,
                 ),
                 DlState::Failed => (
                     format!("失败：{}", t.error.as_deref().unwrap_or("未知错误")),
@@ -1867,44 +1869,46 @@ fn is_dl_hit(k: u8) -> bool {
     )
 }
 
-pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> {
-    if in_rect(x, y, st.clear_rect()) {
-        return Some((HIT_DL_CLEAR, 0));
-    }
+pub(crate) fn focus_targets(st: &AppState) -> Vec<FocusHit> {
+    let mut out = Vec::with_capacity(1 + st.downloads.len() * 3);
+    out.push(FocusHit::new(st.clear_rect(), HIT_DL_CLEAR, 0));
     for i in 0..st.downloads.len() {
         let Some(r) = st.dl_row_rect(i) else {
             continue;
         };
         let (primary, secondary, tertiary) = AppState::dl_buttons(r);
         let t = &st.downloads[i];
-        if in_rect(x, y, primary) {
-            let kind = match t.state {
-                DlState::Downloading | DlState::Queued => HIT_DL_PAUSE,
-                DlState::Done => HIT_DL_INSTALL,
-                _ => HIT_DL_RETRY,
-            };
-            return Some((kind, i));
-        }
+        let kind = match t.state {
+            DlState::Downloading | DlState::Queued => HIT_DL_PAUSE,
+            DlState::Done => HIT_DL_INSTALL,
+            _ => HIT_DL_RETRY,
+        };
+        out.push(FocusHit::new(primary, kind, i));
         // A running row puts "取消" (throw the partial bytes away) in the
         // second slot, right next to "暂停" (keep them for later).
-        if in_rect(x, y, secondary) && matches!(t.state, DlState::Downloading | DlState::Queued) {
-            return Some((HIT_DL_CANCEL, i));
+        if matches!(t.state, DlState::Downloading | DlState::Queued) {
+            out.push(FocusHit::new(secondary, HIT_DL_CANCEL, i));
         }
         // "打开位置" only exists on a finished row; "移除" lives in the
         // leftmost slot so it stays put across Done and Failed states.
-        if in_rect(x, y, secondary) && t.state == DlState::Done {
-            return Some((HIT_DL_OPEN, i));
+        if t.state == DlState::Done {
+            out.push(FocusHit::new(secondary, HIT_DL_OPEN, i));
         }
-        if in_rect(x, y, tertiary)
-            && matches!(
-                t.state,
-                DlState::Done | DlState::Failed | DlState::Canceled | DlState::Paused
-            )
-        {
-            return Some((HIT_DL_REMOVE, i));
+        if matches!(
+            t.state,
+            DlState::Done | DlState::Failed | DlState::Canceled | DlState::Paused
+        ) {
+            out.push(FocusHit::new(tertiary, HIT_DL_REMOVE, i));
         }
     }
-    None
+    out
+}
+
+pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> {
+    focus_targets(st)
+        .into_iter()
+        .find(|f| in_rect(x, y, f.rect))
+        .map(|f| f.target)
 }
 
 pub(crate) fn apply(st: &mut AppState, kind: u8, i: usize) {
@@ -1997,9 +2001,9 @@ mod tests {
         let legacy =
             "服务器返回 HTTP 404（{\"errorcode\":-46628,\"errormsg\":\"file not found\"}）";
         let clean = sanitize_error(legacy);
-        assert_eq!(clean, "下载地址已失效（HTTP 404）");
+        assert_eq!(clean, "下载地址已失效，请重新获取");
         // Already-readable and non-HTTP failures must survive verbatim.
-        let short = "下载地址已失效（HTTP 404）";
+        let short = "下载地址已失效，请重新获取";
         assert_eq!(sanitize_error(short), short);
         assert_eq!(sanitize_error("磁盘空间不足"), "磁盘空间不足");
         assert_eq!(
@@ -2016,6 +2020,13 @@ mod tests {
     fn only_dead_third_party_links_trigger_a_failover() {
         let dead = "服务器返回 HTTP 404（Err-Code: -46628）";
         assert!(link_retryable(false, "https://webcdn.m.qq.com/x.exe", dead));
+        // The release copy no longer shows status codes, so the semantic
+        // wording must trigger the same failover as the legacy snapshot.
+        assert!(link_retryable(
+            false,
+            "https://webcdn.m.qq.com/x.exe",
+            "下载地址已失效，请重新获取"
+        ));
         // DNS / connection failures are just as dead as a 404 and must fan out
         // to another source; the Tencent CDN mostly fails this way.
         assert!(link_retryable(

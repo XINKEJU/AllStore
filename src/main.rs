@@ -265,7 +265,12 @@ fn main() {
                 return;
             }
         };
-        let state = Box::new(app::AppState::new(hwnd, graphics, cw, ch));
+        // The client rect is physical pixels; `AppState` lays everything out in
+        // DIPs so text, cards and the status bar line up with the D2D scale.
+        let scale = graphics.scale.max(0.5);
+        let dip_w = ((cw as f32 / scale) as u32).max(1);
+        let dip_h = ((ch as f32 / scale) as u32).max(1);
+        let state = Box::new(app::AppState::new(hwnd, graphics, dip_w, dip_h));
         // Keep the scheduled task in sync with the preference. Off the UI thread:
         // `schtasks` is a process spawn, and a locked-down machine that refuses
         // it must not delay the first frame.

@@ -134,6 +134,60 @@ pub fn rescan_with(catalog: &[App], local: &[Installed], ignored: &[String]) -> 
         .collect()
 }
 
+/// Chocolatey and Scoop are volunteer-maintained package mirrors. Their
+/// version numbers occasionally follow the *next* channel — Chocolatey listed
+/// Chrome `159.0.8154.59` on this machine while Chrome itself answered
+/// `158.0.8127.108` as the latest stable and the installer-carrying feeds
+/// still shipped 158. A whole-major jump from them is therefore a claim, not
+/// evidence.
+fn community_source(a: &App) -> bool {
+    matches!(a.source.as_deref(), Some("Chocolatey") | Some("Scoop"))
+}
+
+/// First numeric segment of a version (`159.0.8154.59` → `159`).
+fn major_of(v: &str) -> Option<u64> {
+    let s = v.trim().trim_start_matches(['v', 'V']);
+    let head: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    head.parse().ok()
+}
+
+/// Keep a community mirror from pulling the update list a whole major ahead
+/// while a first-party feed still carries the installed major. In that state
+/// the mirror is describing a build the vendor has not rolled out; the honest
+/// answer is the in-line version, even when it means no update today.
+///
+/// Patch-level claims are untouched (`158.0.8000` → `158.0.8127.59` still
+/// counts), and an app that only a community feed carries keeps its updates.
+fn hold_back_major_jump(
+    best: Option<usize>,
+    best_store: Option<usize>,
+    current: &str,
+    catalog: &[App],
+) -> Option<usize> {
+    let b = best?;
+    if !community_source(&catalog[b]) {
+        return best;
+    }
+    let claimed = catalog[b].version.as_deref().unwrap_or("");
+    let (Some(installed_major), Some(claimed_major)) = (major_of(current), major_of(claimed))
+    else {
+        return best;
+    };
+    if claimed_major <= installed_major {
+        return best;
+    }
+    let Some(store) = best_store else { return best };
+    let store_version = catalog[store].version.as_deref().unwrap_or("");
+    if major_of(store_version) != Some(installed_major) {
+        return best;
+    }
+    net::log(&format!(
+        "UPDATE hold name={} community={} store={}",
+        catalog[b].name, claimed, store_version
+    ));
+    Some(store)
+}
+
 /// Pure function so the matching rules can be exercised without network or
 /// registry access.
 ///
@@ -147,6 +201,8 @@ pub fn rescan_with(catalog: &[App], local: &[Installed], ignored: &[String]) -> 
 /// * one local app can match several catalog rows (`微信` and `微信电脑版`, a
 ///   Tencent 3.9 entry next to a Lenovo 4.2.1.9) — only the newest catalog row
 ///   is kept, otherwise the same product shows up twice.
+///
+/// A third ambiguity is *channel*, not version: see [`hold_back_major_jump`].
 pub fn match_updates(catalog: &[App], local: &[Installed]) -> Vec<UpdateItem> {
     // Normalizing both names on every comparison would allocate ~255k short
     // strings for 150 installed apps × 850 catalog rows on the UI thread each
@@ -168,6 +224,7 @@ pub fn match_updates(catalog: &[App], local: &[Installed]) -> Vec<UpdateItem> {
             continue;
         }
         let mut best: Option<usize> = None;
+        let mut best_store: Option<usize> = None;
         for (ci, a) in catalog.iter().enumerate() {
             let Some(v) = a.version.as_deref() else {
                 continue;
@@ -184,8 +241,16 @@ pub fn match_updates(catalog: &[App], local: &[Installed]) -> Vec<UpdateItem> {
             if better {
                 best = Some(ci);
             }
+            if !community_source(a)
+                && match best_store.and_then(|b| catalog[b].version.as_deref()) {
+                    Some(old) => installed::is_newer(v, old),
+                    None => true,
+                }
+            {
+                best_store = Some(ci);
+            }
         }
-        best_for_local[li] = best;
+        best_for_local[li] = hold_back_major_jump(best, best_store, &l.version, catalog);
     }
 
     // Group by catalog row, keeping the newest local version seen for it.
@@ -317,6 +382,103 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].soft_id, "new");
         assert_eq!(out[0].latest, "9.9.37");
+    }
+
+    /// The reported case: Chocolatey claimed Chrome 159 while the first-party
+    /// feeds shipped 158 and Chrome itself reported 158 as the latest.
+    #[test]
+    fn community_major_jump_is_held_back_by_a_same_major_store_row() {
+        let mut store = app("谷歌浏览器 稳定版（64位）", "158.0.8127.89", "lenovo");
+        store.source = Some("联想".into());
+        let mut choco = app("Google Chrome", "159.0.8154.59", "choco");
+        choco.source = Some("Chocolatey".into());
+        let catalog = vec![store, choco];
+        let local = vec![installed("Google Chrome", "158.0.8127.108")];
+        assert!(
+            match_updates(&catalog, &local).is_empty(),
+            "a whole-major jump from a volunteer mirror is not an update"
+        );
+    }
+
+    /// Patch-level claims from a community feed still count.
+    #[test]
+    fn community_patch_update_survives_the_hold_back() {
+        let mut store = app("谷歌浏览器 稳定版", "158.0.7000.10", "lenovo");
+        store.source = Some("联想".into());
+        let mut choco = app("Google Chrome", "158.0.8127.59", "choco");
+        choco.source = Some("Chocolatey".into());
+        let catalog = vec![store, choco];
+        let local = vec![installed("Google Chrome", "158.0.8000.20")];
+        let out = match_updates(&catalog, &local);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].latest, "158.0.8127.59");
+    }
+
+    /// With no first-party row at all, the community feed is all we have.
+    #[test]
+    fn community_only_apps_keep_their_updates() {
+        let mut choco = app("7-Zip", "25.01", "choco");
+        choco.source = Some("Chocolatey".into());
+        let catalog = vec![choco];
+        let local = vec![installed("7-Zip", "24.09")];
+        let out = match_updates(&catalog, &local);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].latest, "25.01");
+    }
+
+    /// When the first-party feeds have moved to the new major, it is a real
+    /// release and the jump must go through.
+    #[test]
+    fn real_major_release_passes_the_guard() {
+        let mut store = app("谷歌浏览器 稳定版", "159.0.8154.59", "lenovo");
+        store.source = Some("联想".into());
+        let mut choco = app("Google Chrome", "159.0.8154.59", "choco");
+        choco.source = Some("Chocolatey".into());
+        let catalog = vec![store, choco];
+        let local = vec![installed("Google Chrome", "158.0.8127.108")];
+        let out = match_updates(&catalog, &local);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].latest, "159.0.8154.59");
+    }
+
+    /// Reproduces the report on the machine it came from: the cached catalog,
+    /// the Chocolatey listing that carried 159, and the real registry.
+    #[test]
+    #[ignore = "reads this machine's caches and registry"]
+    fn real_caches_do_not_offer_a_mirror_only_chrome() {
+        let Some(cache) = crate::catcache::load() else {
+            return;
+        };
+        let Ok(base) = std::env::var("LOCALAPPDATA") else {
+            return;
+        };
+        #[derive(serde::Deserialize)]
+        struct ChocoCache {
+            #[serde(default)]
+            apps: Vec<App>,
+        }
+        let Ok(text) = std::fs::read_to_string(PathBuf::from(base).join("AllStore/choco.json"))
+        else {
+            return;
+        };
+        let Ok(choco) = serde_json::from_str::<ChocoCache>(&text) else {
+            return;
+        };
+        let mut catalog = cache.apps;
+        catalog.extend(choco.apps);
+        assert!(
+            catalog
+                .iter()
+                .any(|a| a.name == "Google Chrome" && a.source.as_deref() == Some("Chocolatey")),
+            "the Chocolatey row has to be present for this test to mean anything"
+        );
+        let local = crate::installed::scan();
+        let out = match_updates(&catalog, &local);
+        let chrome: Vec<&UpdateItem> = out
+            .iter()
+            .filter(|i| i.name.to_lowercase().contains("chrome"))
+            .collect();
+        assert!(chrome.is_empty(), "offered: {chrome:?}");
     }
 
     #[test]

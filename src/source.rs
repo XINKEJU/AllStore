@@ -615,6 +615,36 @@ pub struct Catalog {
     pub warnings: Vec<String>,
 }
 
+/// A snapshot older than this is no longer trusted to describe current
+/// versions; a week is enough to survive a transient outage without keeping
+/// a release from months ago on screen.
+const FALLBACK_MAX_AGE: u64 = 7 * 24 * 3600;
+
+/// Put the rows of failed feeds back from the last successful merged catalog.
+/// Live rows were appended first, so `dedup` keeps them on a name collision.
+fn restore_failed_sources(
+    out: &mut Vec<App>,
+    failed: &[String],
+    cache: Option<crate::catcache::CatalogCache>,
+    now: u64,
+) -> usize {
+    if failed.is_empty() {
+        return 0;
+    }
+    let Some(cache) = cache else { return 0 };
+    if cache.saved_at == 0 || now.saturating_sub(cache.saved_at) > FALLBACK_MAX_AGE {
+        return 0;
+    }
+    let before = out.len();
+    out.extend(
+        cache
+            .apps
+            .into_iter()
+            .filter(|a| failed.iter().any(|f| a.origin() == f)),
+    );
+    out.len() - before
+}
+
 /// Fetch every enabled source and merge the results. `progress(done, total)`
 /// counts requests so the UI can show a determinate bar during start-up, while
 /// `note(text)` carries the free-form stage line ("正在确认 227 个下载地址…").
@@ -718,6 +748,7 @@ pub fn catalog(
     let mut out: Vec<App> = Vec::new();
     let mut sources: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
     for (name, result) in jobs.iter().zip(results) {
         match result {
             Ok(list) if !list.is_empty() => {
@@ -728,11 +759,15 @@ pub fn catalog(
             // A cold Store shelf is expected on the first run of the day: it
             // warms itself in the background, so it is not a warning.
             Ok(_) if name == STORE || name == CHOCO || name == SCOOP => {}
-            Ok(_) => warnings.push(format!("{} 源没有返回任何应用", name)),
+            Ok(_) => {
+                warnings.push(format!("{} 源没有返回任何应用", name));
+                failed.push(name.clone());
+            }
             Err(e) => {
                 net::log(&format!("SOURCE {} FAIL {}", name, e));
                 crate::net::log(&format!("SOURCE {} failed: {}", name, e));
                 warnings.push(format!("{} 来源暂时不可用，已跳过", name));
+                failed.push(name.clone());
             }
         }
     }
@@ -743,6 +778,22 @@ pub fn catalog(
     // same-named row from another source must still be available to survive.
     let mut merged = out;
     let repair = repair_links(token, &mut merged, note);
+    // A failed feed must not silently disappear from the comparison: the
+    // first-party Chrome row is what holds back a community mirror claiming
+    // the next major. Restore that feed's rows from the last good snapshot
+    // before deduplication, so live rows still win on a name collision.
+    let restored = restore_failed_sources(
+        &mut merged,
+        &failed,
+        crate::catcache::load(),
+        crate::update::now(),
+    );
+    if restored > 0 {
+        net::log(&format!(
+            "CATALOG restored={} sources={:?}",
+            restored, failed
+        ));
+    }
     let merged = dedup(merged);
     if repair.dropped > 0 {
         warnings.push(format!(
@@ -863,7 +914,11 @@ fn lenovo(token: &str) -> Result<Vec<App>, String> {
     let groups = net::classes(token)?;
     let mut targets: Vec<(String, String)> = vec![("soft".into(), "-1".into())];
     if let Some(g) = groups.iter().find(|g| g.code == "soft") {
-        for c in g.list.iter().take(6) {
+        // The six categories used to stop at 音乐软件. PDFgear lives under
+        // 办公教育, Notepad-- and 微信开发者工具 under 编程软件 — all public
+        // rows, just further down the sidebar. Walk the whole tree; batches
+        // of four keep the extra requests off the startup critical path.
+        for c in &g.list {
             if c.name == "全部" || c.id.is_empty() {
                 continue;
             }
@@ -872,10 +927,22 @@ fn lenovo(token: &str) -> Result<Vec<App>, String> {
     }
     let mut out = Vec::new();
     let mut failures = 0usize;
-    for (code, id) in &targets {
-        match net::class_apps(token, code, id, 60) {
-            Ok(list) => out.extend(list),
-            Err(_) => failures += 1,
+    for batch in targets.chunks(4) {
+        let results: Vec<Result<Vec<App>, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|(code, id)| scope.spawn(move || net::class_apps(token, code, id, 60)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(Err("分类请求异常".into())))
+                .collect()
+        });
+        for r in results {
+            match r {
+                Ok(list) => out.extend(list),
+                Err(_) => failures += 1,
+            }
         }
     }
     if out.is_empty() && failures > 0 {
@@ -1482,6 +1549,51 @@ mod tests {
         let out = interleave(list);
         assert_eq!(out[0].name, "A");
         assert_eq!(out[1].name, "B");
+    }
+
+    #[test]
+    fn a_failed_feed_reuses_its_last_good_rows() {
+        let cache = crate::catcache::CatalogCache {
+            saved_at: 1000,
+            apps: vec![
+                App {
+                    version: Some("158.0.8127.108".into()),
+                    ..sourced("谷歌浏览器 稳定版（64位）", LENOVO)
+                },
+                sourced("别的来源", TENCENT),
+            ],
+            ..Default::default()
+        };
+        let mut live = vec![sourced("Google Chrome", CHOCO)];
+        let n = restore_failed_sources(&mut live, &[LENOVO.to_string()], Some(cache), 4600);
+        assert_eq!(n, 1);
+        assert_eq!(live[1].version.as_deref(), Some("158.0.8127.108"));
+    }
+
+    #[test]
+    fn an_old_snapshot_or_unrelated_failure_adds_nothing() {
+        let cache = crate::catcache::CatalogCache {
+            saved_at: 1000,
+            apps: vec![sourced("谷歌浏览器 稳定版", LENOVO)],
+            ..Default::default()
+        };
+        let mut live = vec![sourced("Google Chrome", CHOCO)];
+        assert_eq!(
+            restore_failed_sources(
+                &mut live,
+                &[LENOVO.to_string()],
+                Some(cache.clone()),
+                1000 + 8 * 86400
+            ),
+            0,
+            "a week-old snapshot must not dictate today's versions"
+        );
+        assert_eq!(
+            restore_failed_sources(&mut live, &[TENCENT.to_string()], Some(cache), 4600),
+            0,
+            "a Lenovo row cannot stand in for a failed Tencent feed"
+        );
+        assert_eq!(live.len(), 1);
     }
 
     #[test]

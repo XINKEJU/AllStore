@@ -293,6 +293,17 @@ pub fn normalize(s: &str) -> String {
             break;
         }
     }
+    // Winget-style uninstall keys append "版本" before the build number
+    // ("Notepad-- 版本 3.9.1"). It is a version marker, not part of the
+    // product name; dropping the token lets the version-qualified prefix
+    // rule below match the plain catalogue row.
+    if out.contains("版本") {
+        out = out
+            .split_whitespace()
+            .filter(|t| *t != "版本")
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     // The catalogue often uses the Chinese product name while the uninstall
     // key keeps the English one; without this "谷歌浏览器 稳定版" never
     // matches "Google Chrome".
@@ -804,6 +815,9 @@ mod tests {
             "Visual Studio Code",
             "Microsoft Visual Studio Code"
         ));
+        // Winget writes "Notepad-- 版本 3.9.1" into DisplayName, while the
+        // store row is just "Notepad--".
+        assert!(name_matches("Notepad--", "Notepad-- 版本 3.9.1"));
     }
 
     #[test]

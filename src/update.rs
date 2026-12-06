@@ -558,6 +558,37 @@ mod tests {
     }
 
     #[test]
+    fn deeper_lenovo_categories_cover_the_three_reported_updates() {
+        // These rows sit under 办公教育 / 编程软件, past the six categories
+        // the old Lenovo fetch stopped at. Names are the real DisplayName
+        // values from this machine, including winget's "版本" marker.
+        let catalog = vec![
+            app("PDFgear", "3.0.2", "L106619"),
+            app("Notepad--", "3.9.3", "L116867"),
+            app("微信开发者工具", "2.02.2611301", "L100672"),
+        ];
+        let local = vec![
+            installed("PDFgear 3.0.1", "3.0.1"),
+            installed("Notepad-- 版本 3.9.1", "3.9.1"),
+            installed("微信开发者工具 2.02.2609250", "2.02.2609250"),
+        ];
+        let out = match_updates(&catalog, &local);
+        assert_eq!(out.len(), 3);
+        for (name, latest) in [
+            ("PDFgear", "3.0.2"),
+            ("Notepad--", "3.9.3"),
+            ("微信开发者工具", "2.02.2611301"),
+        ] {
+            assert_eq!(
+                out.iter()
+                    .find(|i| i.name == name)
+                    .map(|i| i.latest.as_str()),
+                Some(latest)
+            );
+        }
+    }
+
+    #[test]
     fn unignore_removes_the_id_and_its_display_row() {
         let mut ignored = vec!["1".to_string(), "2".to_string()];
         let mut items = vec![

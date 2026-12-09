@@ -556,6 +556,31 @@ pub fn resolve(spec: &str) -> Result<Install, String> {
     }
 }
 
+/// A mirror link whose bytes no longer match the checksum its package script
+/// advertises fails deterministically: the URL serves whatever build is
+/// current, the checksum pins the build the packager tested. Remember the
+/// broken pair, so the row leaves the shelf and the update list instead of
+/// failing on every click until the package author fixes it.
+pub fn poison_broken_link(spec: &str, served_url: &str) {
+    let Some(id) = spec.strip_prefix("choco:") else {
+        return;
+    };
+    let id = id.trim();
+    let Some((_saved_at, apps, mut verdicts)) = load_cache() else {
+        return;
+    };
+    let is_the_broken_link =
+        |v: &Verdict| matches!(v, Verdict::Link { url, .. } if url == served_url);
+    if !verdicts.get(id).is_some_and(is_the_broken_link) {
+        return;
+    }
+    verdicts.insert(id.to_string(), Verdict::Unusable);
+    save_cache(&apps, &verdicts);
+    net::log(&format!(
+        "CHOCO poisoned {id}: checksum never matches the served bytes"
+    ));
+}
+
 /// Best knowledge about a package: the cached verdict when it is still fresh,
 /// otherwise a live probe.
 fn verdict(id: &str) -> Verdict {
@@ -930,6 +955,28 @@ fn save_cache(apps: &[App], verdicts: &Verdicts) {
 mod tests {
     use super::*;
     use crate::zip::stored_zip;
+
+    #[test]
+    #[ignore = "requires live network"]
+    fn live_git_embedded_installer_extracts() {
+        // The Git package ships a ~70 MB setup executable inside the `.nupkg`
+        // — the old 64 MB inflate cap turned every Git download into
+        // "解压结果过大". The cap is 256 MB now, so the payload must survive.
+        let install = resolve("choco:git").expect("git package must resolve");
+        match install {
+            Install::Embedded { bytes, ext } => {
+                println!("git embedded: {} bytes .{}", bytes.len(), ext);
+                assert!(
+                    bytes.len() > 60 * 1024 * 1024,
+                    "the Git installer is ~70 MB; got {} bytes",
+                    bytes.len()
+                );
+            }
+            Install::Link { url, .. } => {
+                println!("git resolved to a link: {url}");
+            }
+        }
+    }
 
     fn entry_xml(id: &str, title: &str, summary: &str, tags: &str) -> String {
         format!(

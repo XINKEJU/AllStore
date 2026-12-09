@@ -11,9 +11,11 @@
 //! error rather than panicking, and the output cap keeps a zip bomb from
 //! eating the machine's memory.
 
-/// Hard ceiling on decompressed output. A real package manifest is a few
-/// kilobytes; anything approaching this is not a manifest.
-const MAX_OUT: usize = 64 * 1024 * 1024;
+/// Hard ceiling on decompressed output. A package manifest is a few
+/// kilobytes, but embedded installers are extracted with this same decoder —
+/// the Git package alone carries a ~70 MB setup executable — so the cap has
+/// to leave room for real payloads while still stopping a zip bomb.
+const MAX_OUT: usize = 256 * 1024 * 1024;
 
 /// LSB-first bit reader. DEFLATE packs bits starting at the least significant
 /// bit of each byte, which is the opposite of how integers are written.

@@ -860,6 +860,15 @@ impl AppState {
                     break Err("已暂停".into());
                 }
             };
+            // A checksum that never matches the served bytes is a broken
+            // mirror pair, not a flaky link: remember it so the row stops
+            // being offered instead of failing on every retry.
+            if let Err(e) = &result
+                && crate::hash::is_mismatch(e)
+                && part_key.starts_with("choco:")
+            {
+                crate::choco::poison_broken_link(&part_key, &url);
+            }
             post(h, WM_APP_DL_DONE, Payload::DlDone { id, result });
         });
     }

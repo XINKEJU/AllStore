@@ -129,8 +129,10 @@ pub(crate) fn max_concurrent() -> usize {
 pub(crate) fn set_max_concurrent(n: usize) {
     CONCURRENCY.store(n.clamp(1, 6), Ordering::Relaxed);
 }
-/// Automatic retries per task after a transport failure (2 s, 4 s backoff).
-const MAX_RETRIES: u32 = 2;
+/// Automatic retries per task after a transport failure (2 s/4 s/6 s/8 s
+/// backoff). Every attempt resumes from the `.part`, so retries are cheap;
+/// four of them ride out a Wi-Fi roam or a CDN hiccup on a bad link.
+const MAX_RETRIES: u32 = 4;
 /// One sample every 500 ms -> a 36 second rolling window.
 pub(crate) const SPEED_SAMPLES: usize = 72;
 pub(crate) const DL_CHART_TOP: f32 = TOP_H + 96.0;

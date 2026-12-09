@@ -83,6 +83,18 @@ pub fn save_cache(cache: &Cache) {
     }
 }
 
+/// A merged catalogue this young is reused for the comparison instead of
+/// re-fetching every source. The store window refreshes its snapshot on every
+/// start, so a "check again" click minutes later is a pure local re-scan:
+/// instant, and immune to a flaky network right when the user is retrying.
+const FRESH_SNAPSHOT: u64 = 20 * 60;
+
+/// True when the disk snapshot is young enough to stand in for a fetch.
+/// Pure so it can be tested without touching the filesystem.
+fn snapshot_is_fresh(saved_at: u64, now: u64) -> bool {
+    saved_at > 0 && now > saved_at && now - saved_at < FRESH_SNAPSHOT
+}
+
 /// Pull a broad catalog from every enabled source. A failed source is skipped
 /// (its warning is logged) instead of aborting the whole check, so the store
 /// still opens when one feed is down.
@@ -90,6 +102,17 @@ fn catalog(
     token: &str,
     progress: &mut (dyn FnMut(usize, usize) + Send),
 ) -> Result<Vec<App>, String> {
+    if let Some(c) = crate::catcache::load()
+        && snapshot_is_fresh(c.saved_at, now())
+    {
+        net::log(&format!(
+            "CATALOG fresh snapshot reuse apps={} saved_at={}",
+            c.apps.len(),
+            c.saved_at
+        ));
+        progress(1, 1);
+        return Ok(c.apps);
+    }
     let mut quiet = |_: &str| {};
     let merged = crate::source::catalog(token, progress, &mut quiet);
     net::log(&format!(
@@ -331,6 +354,19 @@ pub fn unignore(
 mod tests {
     use super::*;
     use crate::installed::Installed;
+
+    #[test]
+    fn only_a_recent_snapshot_counts_as_fresh() {
+        let t = 1_800_000_000;
+        assert!(snapshot_is_fresh(t - 60, t), "1 分钟前的快照可复用");
+        assert!(snapshot_is_fresh(t - 19 * 60, t), "19 分钟内的快照可复用");
+        assert!(
+            !snapshot_is_fresh(t - 21 * 60, t),
+            "超过 20 分钟必须重新拉目录"
+        );
+        assert!(!snapshot_is_fresh(0, t), "没有时间戳的快照不可信");
+        assert!(!snapshot_is_fresh(t + 400, t), "来自未来的时间戳不可信");
+    }
 
     fn app(name: &str, ver: &str, id: &str) -> App {
         App {

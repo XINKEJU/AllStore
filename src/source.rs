@@ -625,13 +625,13 @@ const FALLBACK_MAX_AGE: u64 = 7 * 24 * 3600;
 fn restore_failed_sources(
     out: &mut Vec<App>,
     failed: &[String],
-    cache: Option<crate::catcache::CatalogCache>,
+    cache: Option<&crate::catcache::CatalogCache>,
     now: u64,
 ) -> usize {
+    let Some(cache) = cache else { return 0 };
     if failed.is_empty() {
         return 0;
     }
-    let Some(cache) = cache else { return 0 };
     if cache.saved_at == 0 || now.saturating_sub(cache.saved_at) > FALLBACK_MAX_AGE {
         return 0;
     }
@@ -639,10 +639,44 @@ fn restore_failed_sources(
     out.extend(
         cache
             .apps
-            .into_iter()
-            .filter(|a| failed.iter().any(|f| a.origin() == f)),
+            .iter()
+            .filter(|a| failed.iter().any(|f| a.origin() == f))
+            .cloned(),
     );
     out.len() - before
+}
+
+/// A source that answers but returns a fraction of its usual row count is not
+/// healthy: Lenovo's "all categories" call alone yields 60 rows, and on a bad
+/// network the per-category calls can all time out behind it. Treating that
+/// as success would replace a 1200-row catalogue with a 60-row one and the
+/// update check would quietly miss everything outside the first page.
+fn source_is_thin(live: usize, snapshot: usize) -> bool {
+    snapshot >= 60 && live * 2 < snapshot
+}
+
+/// A source answered with far fewer rows than its last good snapshot: keep
+/// the live rows (they are the freshest) and re-add the snapshot rows behind
+/// them so the comparison still sees the whole catalogue. Live rows win on a
+/// name collision because dedup keeps the first occurrence.
+fn restore_thin_sources(
+    out: &mut Vec<App>,
+    live_counts: &[(&str, usize)],
+    cache: Option<&crate::catcache::CatalogCache>,
+) -> usize {
+    let Some(cache) = cache else { return 0 };
+    let mut fixed = 0usize;
+    for (name, live) in live_counts {
+        let snapshot = cache.apps.iter().filter(|a| a.origin() == *name).count();
+        if source_is_thin(*live, snapshot) {
+            net::log(&format!(
+                "SOURCE {name} thin apps={live} snapshot={snapshot} restoring"
+            ));
+            out.extend(cache.apps.iter().filter(|a| a.origin() == *name).cloned());
+            fixed += 1;
+        }
+    }
+    fixed
 }
 
 /// Fetch every enabled source and merge the results. `progress(done, total)`
@@ -749,11 +783,13 @@ pub fn catalog(
     let mut sources: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    let mut live_counts: Vec<(&str, usize)> = Vec::new();
     for (name, result) in jobs.iter().zip(results) {
         match result {
             Ok(list) if !list.is_empty() => {
                 net::log(&format!("SOURCE {} apps={}", name, list.len()));
                 sources.push(name.clone());
+                live_counts.push((name.as_str(), list.len()));
                 out.extend(list);
             }
             // A cold Store shelf is expected on the first run of the day: it
@@ -782,12 +818,16 @@ pub fn catalog(
     // first-party Chrome row is what holds back a community mirror claiming
     // the next major. Restore that feed's rows from the last good snapshot
     // before deduplication, so live rows still win on a name collision.
-    let restored = restore_failed_sources(
-        &mut merged,
-        &failed,
-        crate::catcache::load(),
-        crate::update::now(),
-    );
+    let cache = crate::catcache::load();
+    let thin_restored = restore_thin_sources(&mut merged, &live_counts, cache.as_ref());
+    if thin_restored > 0 {
+        warnings.push(format!(
+            "网络不稳：{} 个来源只返回了部分目录，已用上次快照补齐",
+            thin_restored
+        ));
+    }
+    let restored =
+        restore_failed_sources(&mut merged, &failed, cache.as_ref(), crate::update::now());
     if restored > 0 {
         net::log(&format!(
             "CATALOG restored={} sources={:?}",
@@ -1091,7 +1131,58 @@ fn github() -> Result<Vec<App>, String> {
     if out.is_empty() {
         return Err("内置清单为空".into());
     }
+    if let Some(row) = vscode_row() {
+        out.push(row);
+    }
     Ok(out)
+}
+
+/// Visual Studio Code ships its installers on the official update CDN: every
+/// GitHub release since 1.146 has zero assets, so the generic release
+/// resolver finds nothing. One request yields the latest version, and a
+/// stable `latest` URL redirects to the current per-user setup — the scope
+/// that needs no admin prompt and cannot clash with a machine install.
+const VSCODE_RELEASES: &str = "https://update.code.visualstudio.com/api/releases/stable";
+const VSCODE_USER_SETUP: &str = "https://update.code.visualstudio.com/latest/win32-x64-user/stable";
+
+/// Latest stable version out of the releases API payload (`["1.149.1", …]`).
+/// Pure so the selection rule is testable without a network.
+fn latest_stable_version(payload: &serde_json::Value) -> Option<String> {
+    payload
+        .as_array()?
+        .first()?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// One live row for VS Code. The name keeps "Microsoft … User" so it both
+/// matches the per-user uninstall key ("Microsoft Visual Studio Code (User)")
+/// and dedups away from Lenovo's "Visual Studio Code User" row, whose public
+/// catalogue version often trails a release by a day. A failing version API
+/// must not sink the whole GitHub shelf, so the row is optional.
+fn vscode_row() -> Option<App> {
+    let payload = match net::fetch_json(VSCODE_RELEASES) {
+        Ok(p) => p,
+        Err(e) => {
+            net::log(&format!("VSCODE FAIL {e}"));
+            return None;
+        }
+    };
+    let latest = latest_stable_version(&payload)?;
+    net::log(&format!("VSCODE latest={latest}"));
+    Some(App {
+        id: format!("V{:016x}", hash("microsoft/vscode")),
+        name: "Microsoft Visual Studio Code User".into(),
+        version: Some(latest),
+        logo: Some("https://avatars.githubusercontent.com/microsoft?size=256".into()),
+        desc: Some("微软官方开源代码编辑器（用户版安装包，官方更新通道）".into()),
+        category: Some("编程软件".into()),
+        dl_a: Some(VSCODE_USER_SETUP.into()),
+        source: Some(GITHUB.into()),
+        ..Default::default()
+    })
 }
 
 /// File-name fragments that disqualify an asset: signatures, checksums,
@@ -1158,6 +1249,12 @@ pub(crate) fn pick_windows_asset<'a>(names: &[&'a str], app: &str) -> Option<&'a
         }
         if ASSET_INSTALL.iter().any(|g| low.contains(g)) {
             s += 3.0;
+        }
+        // When a release ships both install scopes (VS Code does: UserSetup
+        // and Setup), prefer the per-user one — no admin prompt, and it never
+        // spawns a second machine-wide copy next to an existing user install.
+        if low.contains("usersetup") {
+            s += 1.5;
         }
         if low.ends_with(".msi") {
             s += 1.0;
@@ -1565,7 +1662,7 @@ mod tests {
             ..Default::default()
         };
         let mut live = vec![sourced("Google Chrome", CHOCO)];
-        let n = restore_failed_sources(&mut live, &[LENOVO.to_string()], Some(cache), 4600);
+        let n = restore_failed_sources(&mut live, &[LENOVO.to_string()], Some(&cache), 4600);
         assert_eq!(n, 1);
         assert_eq!(live[1].version.as_deref(), Some("158.0.8127.108"));
     }
@@ -1582,18 +1679,59 @@ mod tests {
             restore_failed_sources(
                 &mut live,
                 &[LENOVO.to_string()],
-                Some(cache.clone()),
+                Some(&cache),
                 1000 + 8 * 86400
             ),
             0,
             "a week-old snapshot must not dictate today's versions"
         );
         assert_eq!(
-            restore_failed_sources(&mut live, &[TENCENT.to_string()], Some(cache), 4600),
+            restore_failed_sources(&mut live, &[TENCENT.to_string()], Some(&cache), 4600),
             0,
             "a Lenovo row cannot stand in for a failed Tencent feed"
         );
         assert_eq!(live.len(), 1);
+    }
+
+    #[test]
+    fn a_thin_feed_is_topped_up_from_the_snapshot() {
+        // The thin guard only fires for sources with a meaningful baseline
+        // (60+ rows), so build a snapshot that size.
+        let snapshot_apps: Vec<App> = (1..=70)
+            .map(|i| sourced(&format!("联想{i:02}"), LENOVO))
+            .chain(std::iter::once(sourced("腾讯A", TENCENT)))
+            .collect();
+        let cache = crate::catcache::CatalogCache {
+            saved_at: 1000,
+            apps: snapshot_apps,
+            ..Default::default()
+        };
+        // Only the "all categories" batch answered: 1 row where the snapshot
+        // carried 70. The live row stays first; the snapshot rows follow.
+        let mut live = vec![sourced("联想00", LENOVO)];
+        let n = restore_thin_sources(&mut live, &[("联想", 1)], Some(&cache));
+        assert_eq!(n, 1);
+        assert_eq!(live.len(), 71);
+        assert_eq!(live[0].name, "联想00", "live rows stay in front");
+        assert_eq!(live[1].name, "联想01");
+        // A healthy feed (40 of 70) is left alone: half of the baseline is
+        // tolerated, replacing it would be worse than trusting the live rows.
+        let mut healthy: Vec<App> = (0..40)
+            .map(|i| sourced(&format!("联想{i:02}"), LENOVO))
+            .collect();
+        assert_eq!(
+            restore_thin_sources(&mut healthy, &[("联想", 40)], Some(&cache)),
+            0
+        );
+        assert_eq!(healthy.len(), 40);
+        // A source the snapshot barely knows is exempt: a genuinely small
+        // feed must not get a big stale catalogue glued onto it.
+        let mut small = vec![sourced("GitHubA", GITHUB)];
+        assert_eq!(
+            restore_thin_sources(&mut small, &[("GitHub", 3)], Some(&cache)),
+            0
+        );
+        assert_eq!(small.len(), 1);
     }
 
     #[test]
@@ -1728,6 +1866,29 @@ mod tests {
         assert!(list.len() > 100, "feed returned too few rows");
         assert!(list.iter().all(|a| a.download_url().starts_with("http")));
         assert!(list.iter().any(|a| a.logo.is_some()));
+    }
+
+    #[test]
+    #[ignore = "requires live network"]
+    fn live_vscode_row_carries_the_real_latest_version() {
+        let row = vscode_row().expect("vscode update feed must answer");
+        println!("vscode v={:?} dl={:?}", row.version, row.dl_a);
+        let v = row.version.expect("a version");
+        assert!(
+            v.chars().next().is_some_and(|c| c.is_ascii_digit()) && v.contains('.'),
+            "not a version string: {v}"
+        );
+        assert_eq!(row.dl_a.as_deref(), Some(VSCODE_USER_SETUP));
+        // The row must match the per-user uninstall key and stay distinct
+        // from Lenovo's catalogue row in the name dedup.
+        assert!(crate::installed::name_matches(
+            &row.name,
+            "Microsoft Visual Studio Code (User)"
+        ));
+        assert_ne!(
+            crate::source::normalise(&row.name),
+            crate::source::normalise("Visual Studio Code User")
+        );
     }
 
     fn row(name: &str, source: &str, url: &str) -> App {
@@ -2000,6 +2161,43 @@ mod tests {
             None
         );
         assert_eq!(pick_windows_asset(&[], "x"), None);
+    }
+
+    #[test]
+    fn vscode_version_takes_the_first_release_entry() {
+        let p: serde_json::Value =
+            serde_json::from_str(r#"["1.149.1","1.149.0","1.148.0"]"#).unwrap();
+        assert_eq!(
+            latest_stable_version(&p).as_deref(),
+            Some("1.149.1"),
+            "the API lists newest first"
+        );
+        let spaced: serde_json::Value =
+            serde_json::from_str(r#"["  1.150.0 ", "1.149.0"]"#).unwrap();
+        assert_eq!(latest_stable_version(&spaced).as_deref(), Some("1.150.0"));
+        assert_eq!(latest_stable_version(&serde_json::Value::Null), None);
+        assert_eq!(
+            latest_stable_version(&serde_json::json!([])),
+            None,
+            "an empty payload means no row"
+        );
+    }
+
+    #[test]
+    fn vs_code_user_setup_wins_over_the_machine_installer() {
+        // Every VS Code release ships both scopes; a per-user setup needs no
+        // admin prompt and cannot clash with an existing user install.
+        assert_eq!(
+            pick_windows_asset(
+                &[
+                    "VSCodeUserSetup-x64-1.149.1.exe",
+                    "VSCodeSetup-x64-1.149.1.exe",
+                    "VSCode-win32-x64-1.149.1.zip",
+                ],
+                "Visual Studio Code"
+            ),
+            Some("VSCodeUserSetup-x64-1.149.1.exe")
+        );
     }
 
     #[test]

@@ -44,7 +44,10 @@ impl AppState {
     /// Rebuild the row list from the current inventory and catalog snapshot.
     /// Called on page entry and on "刷新"; the registry walk is the only I/O.
     pub fn rebuild_library(&mut self) {
-        let apps = self.inventory.apps();
+        // A product can leave several uninstall keys behind (superseded JetBrains
+        // IDEs, split Python interpreter/components). Show only the newest row
+        // per product series so the library doesn't list the same app twice.
+        let apps = keep_newest_per_series(self.inventory.apps());
         // Normalize the catalog once for the whole page; doing it per row
         // meant ~150 × 850 string pairs allocated on every entry to "我的软件".
         let catalog_norm: Vec<String> = self
@@ -52,9 +55,20 @@ impl AppState {
             .iter()
             .map(|a| installed::normalize(&a.name))
             .collect();
+        // The update page groups local rows by the catalog row they match and
+        // compares against the *highest* local version in that group. The
+        // library must do the same, or a superseded old row (e.g. IDEA 2025.2
+        // after 2026.2 was installed) keeps offering an update the update page
+        // correctly suppresses. Compute the per-catalog-row local ceiling once.
+        let local_ceiling = local_version_ceiling(&apps, &self.update_catalog, &catalog_norm);
         let mut rows = Vec::with_capacity(apps.len());
-        for a in apps {
-            rows.push(lib_row(a, &self.update_catalog, &catalog_norm));
+        for a in &apps {
+            rows.push(lib_row(
+                a,
+                &self.update_catalog,
+                &catalog_norm,
+                &local_ceiling,
+            ));
         }
         self.lib_rows = rows;
         // A new scan can point a row at a different executable (an update in
@@ -475,15 +489,119 @@ fn run_uninstaller(cmd: &str) -> Result<(), String> {
     }
 }
 
-/// Best matching catalog entry for a local app, if it is strictly newer.
+/// Product-series key: the normalized name up to (but excluding) its first
+/// purely numeric token. Version-qualified uninstall keys then collapse onto
+/// the same series — `intellij idea 2025 2 5` and `intellij idea 2026 2 2`
+/// both become `intellij idea`; `python 3 14 4` and `python 3 15 0 core
+/// interpreter` both become `python`. Names without a leading numeric token
+/// (`google chrome`, `microsoft edge webview2`) keep their full key.
+fn series_key(i: &Installed) -> String {
+    let norm = installed::normalize(&i.name);
+    // Side-by-side families: several versions/genuinely different products
+    // share a prefix but must stay as separate cards (x86/x64 VC++ runtimes,
+    // Java 8 + 21, .NET 6 + 8, VS 2019 + 2022). Their "versions" are features
+    // users install together, not a superseded copy to be hidden.
+    const SIDE_BY_SIDE: [&str; 6] = [
+        "microsoft visual c",
+        "microsoft visual studio",
+        "java",
+        "net",
+        "redistributable",
+        "runtime",
+    ];
+    if SIDE_BY_SIDE
+        .iter()
+        .any(|k| norm == *k || norm.starts_with(&format!("{} ", k)))
+    {
+        // Use the raw name (lowercased) so x86/x64 and other distinctions that
+        // `normalize` strips are preserved — each variant stays its own card.
+        return i.name.to_lowercase();
+    }
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    let cut = words
+        .iter()
+        .position(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()));
+    match cut {
+        Some(n) if n > 0 => words[..n].join(" "),
+        _ => norm,
+    }
+}
+
+/// Keep only the newest installed row per product series. Superseded versions
+/// leave stale uninstall keys that would otherwise show up as duplicate cards
+/// ("IntelliJ IDEA 2025.2.5" next to the installed 2026.2.2). The highest
+/// version wins. On a tie, prefer the row that has a real executable: Python's
+/// split components all report the same version but the child keys carry no
+/// DisplayIcon, so keeping one of them would grey out "打开/定位" while the
+/// interpreter row next to it is the one that actually launches.
+fn keep_newest_per_series(apps: &[Installed]) -> Vec<Installed> {
+    let mut by_series: Vec<(String, Installed)> = Vec::new();
+    for a in apps {
+        let key = series_key(a);
+        match by_series.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, kept)) => {
+                let newer = installed::is_newer(&a.version, &kept.version);
+                let same_but_runnable = a.version == kept.version
+                    && installed::launch_path(a).is_some()
+                    && installed::launch_path(kept).is_none();
+                if newer || same_but_runnable {
+                    *kept = a.clone();
+                }
+            }
+            None => by_series.push((key, a.clone())),
+        }
+    }
+    by_series.into_iter().map(|(_, a)| a).collect()
+}
+
+/// For each catalog row, the highest version of any local app that matches it.
+///
+/// One product can leave several uninstall keys behind — a superseded JetBrains
+/// IDE, or Python's split interpreter/components. Comparing each local row to
+/// the catalog on its own offers an update even when a newer sibling is already
+/// installed. The update page groups by catalog row and uses this ceiling; the
+/// library has to agree or it shows buttons the update page does not.
+fn local_version_ceiling(
+    local: &[Installed],
+    catalog: &[crate::model::App],
+    catalog_norm: &[String],
+) -> Vec<Option<String>> {
+    let local_norm: Vec<String> = local
+        .iter()
+        .map(|l| installed::normalize(&l.name))
+        .collect();
+    let mut ceiling: Vec<Option<String>> = vec![None; catalog.len()];
+    for (ci, _) in catalog.iter().enumerate() {
+        for (li, l) in local.iter().enumerate() {
+            if l.version.trim().is_empty()
+                || !installed::matches_normalized(&catalog_norm[ci], &local_norm[li])
+            {
+                continue;
+            }
+            let higher = ceiling[ci]
+                .as_deref()
+                .is_none_or(|old| installed::is_newer(&l.version, old));
+            if higher {
+                ceiling[ci] = Some(l.version.clone());
+            }
+        }
+    }
+    ceiling
+}
+
+/// Best matching catalog entry for a local app, if it is strictly newer than
+/// the highest local version of that same product (`local_ceiling`). This
+/// mirrors `update::match_updates` so the library and the update page never
+/// disagree about what can be updated.
 fn best_update(
     catalog: &[crate::model::App],
     catalog_norm: &[String],
     local: &Installed,
+    local_ceiling: &[Option<String>],
 ) -> Option<(String, String, Option<String>)> {
     let local_norm = installed::normalize(&local.name);
-    let mut best: Option<&crate::model::App> = None;
-    for (a, n) in catalog.iter().zip(catalog_norm) {
+    let mut best: Option<usize> = None;
+    for (ci, (a, n)) in catalog.iter().zip(catalog_norm).enumerate() {
         let Some(v) = a.version.as_deref() else {
             continue;
         };
@@ -491,21 +609,31 @@ fn best_update(
             continue;
         }
         let better = best
-            .and_then(|b| b.version.as_deref())
+            .and_then(|b| catalog[b].version.as_deref())
             .is_none_or(|old| installed::is_newer(v, old));
         if better {
-            best = Some(a);
+            best = Some(ci);
         }
     }
-    let a = best?;
+    let ci = best?;
+    let a = &catalog[ci];
     let latest = a.version.clone().unwrap_or_default();
-    if !installed::is_newer(&latest, &local.version) {
+    let current = local_ceiling
+        .get(ci)
+        .and_then(|c| c.as_deref())
+        .unwrap_or(&local.version);
+    if !installed::is_newer(&latest, current) {
         return None;
     }
     Some((a.download_url(), latest, a.hash.clone()))
 }
 
-fn lib_row(a: &Installed, catalog: &[crate::model::App], catalog_norm: &[String]) -> LibRow {
+fn lib_row(
+    a: &Installed,
+    catalog: &[crate::model::App],
+    catalog_norm: &[String],
+    local_ceiling: &[Option<String>],
+) -> LibRow {
     let launch = installed::launch_path(a);
     LibRow {
         name: a.name.clone(),
@@ -517,7 +645,7 @@ fn lib_row(a: &Installed, catalog: &[crate::model::App], catalog_norm: &[String]
         icon: installed::icon_image(a).or_else(|| launch.clone()),
         launch,
         uninstall: a.uninstall.clone(),
-        update: best_update(catalog, catalog_norm, a),
+        update: best_update(catalog, catalog_norm, a, local_ceiling),
     }
 }
 
@@ -525,6 +653,51 @@ fn lib_row(a: &Installed, catalog: &[crate::model::App], catalog_norm: &[String]
 mod tests {
     use super::*;
     use crate::model::App;
+
+    /// Diagnostic against this machine's real registry + catalog: the reported
+    /// IDEA/Python rows must collapse to one card each and offer no update,
+    /// because the newest version is already installed.
+    #[test]
+    #[ignore = "requires this machine's real AllStore cache"]
+    fn diag_real_library_has_no_duplicate_or_stale_updates() {
+        let catalog = crate::catcache::load().expect("catalog cache").apps;
+        let catalog_norm: Vec<String> = catalog
+            .iter()
+            .map(|a| installed::normalize(&a.name))
+            .collect();
+        let raw = installed::scan();
+        let apps = keep_newest_per_series(&raw);
+        let ceiling = local_version_ceiling(&apps, &catalog, &catalog_norm);
+
+        let idea: Vec<&Installed> = apps
+            .iter()
+            .filter(|a| a.name.to_ascii_lowercase().contains("intellij idea"))
+            .collect();
+        println!(
+            "IDEA cards: {:?}",
+            idea.iter().map(|a| &a.name).collect::<Vec<_>>()
+        );
+        assert_eq!(idea.len(), 1, "IDEA should be a single merged card");
+
+        let python: Vec<&Installed> = apps
+            .iter()
+            .filter(|a| a.name.to_ascii_lowercase().starts_with("python"))
+            .collect();
+        println!(
+            "Python cards: {:?}",
+            python.iter().map(|a| &a.name).collect::<Vec<_>>()
+        );
+        for a in idea.iter().chain(python.iter()) {
+            let u = best_update(&catalog, &catalog_norm, a, &ceiling);
+            println!(
+                "  {} {} -> {:?}",
+                a.name,
+                a.version,
+                u.as_ref().map(|x| &x.1)
+            );
+            assert!(u.is_none(), "{} should not offer an update", a.name);
+        }
+    }
 
     fn app(name: &str, ver: &str) -> App {
         App {
@@ -554,16 +727,168 @@ mod tests {
             version: "1.0".into(),
             ..Default::default()
         };
+        let local = vec![newer.clone(), same.clone(), unknown.clone()];
         let norm: Vec<String> = catalog
             .iter()
             .map(|a| installed::normalize(&a.name))
             .collect();
+        let ceiling = local_version_ceiling(&local, &catalog, &norm);
         assert_eq!(
-            best_update(&catalog, &norm, &newer),
+            best_update(&catalog, &norm, &newer, &ceiling),
             Some(("https://cdn/x.exe".to_string(), "3.9.10".to_string(), None,))
         );
-        assert!(best_update(&catalog, &norm, &same).is_none());
-        assert!(best_update(&catalog, &norm, &unknown).is_none());
+        assert!(best_update(&catalog, &norm, &same, &ceiling).is_none());
+        assert!(best_update(&catalog, &norm, &unknown, &ceiling).is_none());
+    }
+
+    /// Reported case: IDEA 2026.2 was installed but the superseded 2025.2
+    /// uninstall key remained. The old row must not offer an update to the
+    /// version already installed, matching what the update page shows.
+    #[test]
+    fn superseded_old_row_does_not_offer_the_installed_update() {
+        let catalog = vec![app("IntelliJ IDEA", "262.10315.125")];
+        let old = Installed {
+            name: "IntelliJ IDEA 2025.2.5".into(),
+            version: "252.28238.7".into(),
+            ..Default::default()
+        };
+        let current = Installed {
+            name: "IntelliJ IDEA 2026.2.2".into(),
+            version: "262.10315.125".into(),
+            ..Default::default()
+        };
+        let local = vec![old.clone(), current.clone()];
+        let norm: Vec<String> = catalog
+            .iter()
+            .map(|a| installed::normalize(&a.name))
+            .collect();
+        let ceiling = local_version_ceiling(&local, &catalog, &norm);
+        // Both rows share their catalog product; its local ceiling is the
+        // already-installed 262, so neither row offers an update.
+        assert_eq!(ceiling[0].as_deref(), Some("262.10315.125"));
+        assert!(best_update(&catalog, &norm, &old, &ceiling).is_none());
+        assert!(best_update(&catalog, &norm, &current, &ceiling).is_none());
+    }
+
+    /// Python leaves split uninstall keys (interpreter + components). A newer
+    /// component must suppress the update hint on the older interpreter row.
+    #[test]
+    fn newer_sibling_suppresses_update_on_older_row() {
+        let catalog = vec![app("Python", "3.15.150.0")];
+        let old = Installed {
+            name: "Python 3.14.4".into(),
+            version: "3.14-64".into(),
+            ..Default::default()
+        };
+        let new = Installed {
+            name: "Python 3.15.0 Core Interpreter (64-bit)".into(),
+            version: "3.15.150.0".into(),
+            ..Default::default()
+        };
+        let local = vec![old.clone(), new];
+        let norm: Vec<String> = catalog
+            .iter()
+            .map(|a| installed::normalize(&a.name))
+            .collect();
+        let ceiling = local_version_ceiling(&local, &catalog, &norm);
+        assert!(best_update(&catalog, &norm, &old, &ceiling).is_none());
+    }
+
+    #[test]
+    fn only_newest_row_per_series_survives() {
+        let old = Installed {
+            name: "IntelliJ IDEA 2025.2.5".into(),
+            version: "252.28238.7".into(),
+            ..Default::default()
+        };
+        let current = Installed {
+            name: "IntelliJ IDEA 2026.2.2".into(),
+            version: "262.10315.125".into(),
+            ..Default::default()
+        };
+        let chrome = Installed {
+            name: "Google Chrome".into(),
+            version: "158.0.8127.108".into(),
+            ..Default::default()
+        };
+        let webview = Installed {
+            name: "Microsoft Edge WebView2".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+        let edge = Installed {
+            name: "Microsoft Edge".into(),
+            version: "158.0.0".into(),
+            ..Default::default()
+        };
+        let kept = keep_newest_per_series(&[old, current, chrome, webview, edge]);
+        // Five inputs -> four series: the two IDEs collapse, Edge and its
+        // WebView2 component stay distinct, Chrome stays distinct.
+        assert_eq!(kept.len(), 4);
+        assert!(kept.iter().any(|a| a.name == "IntelliJ IDEA 2026.2.2"));
+        assert!(!kept.iter().any(|a| a.name == "IntelliJ IDEA 2025.2.5"));
+        assert!(kept.iter().any(|a| a.name == "Google Chrome"));
+        assert!(kept.iter().any(|a| a.name == "Microsoft Edge WebView2"));
+        assert!(kept.iter().any(|a| a.name == "Microsoft Edge"));
+    }
+
+    #[test]
+    fn side_by_side_families_are_not_merged() {
+        // VC++ x86/x64, Java 8/21, .NET 6/8 and VS 2019/2022 are installed
+        // together on purpose; collapsing them would hide real dependencies.
+        let vcx64 = Installed {
+            name: "Microsoft Visual C++ 2015-2022 Redistributable (x64)".into(),
+            version: "14.40".into(),
+            ..Default::default()
+        };
+        let vcx86 = Installed {
+            name: "Microsoft Visual C++ 2015-2022 Redistributable (x86)".into(),
+            version: "14.40".into(),
+            ..Default::default()
+        };
+        let java8 = Installed {
+            name: "Java 8 Update 401".into(),
+            version: "8.0.4010.10".into(),
+            ..Default::default()
+        };
+        let java21 = Installed {
+            name: "Java 21.0.1".into(),
+            version: "21.0.1".into(),
+            ..Default::default()
+        };
+        let net6 = Installed {
+            name: ".NET 6.0 Runtime".into(),
+            version: "6.0.36".into(),
+            ..Default::default()
+        };
+        let net8 = Installed {
+            name: ".NET 8.0 Runtime".into(),
+            version: "8.0.10".into(),
+            ..Default::default()
+        };
+        let kept = keep_newest_per_series(&[vcx64, vcx86, java8, java21, net6, net8]);
+        assert_eq!(kept.len(), 6, "all side-by-side runtimes must survive");
+    }
+
+    #[test]
+    fn same_version_prefers_the_row_that_can_launch() {
+        // Python's version-qualified components all report 3.15.150.0 but only
+        // the interpreter key carries a real executable. Keep that one so the
+        // merged card still has working 打开/定位 buttons.
+        let component = Installed {
+            name: "Python 3.15.0 Core Interpreter (64-bit)".into(),
+            version: "3.15.150.0".into(),
+            ..Default::default()
+        };
+        let runnable = Installed {
+            name: "Python 3.15.0 (64-bit)".into(),
+            version: "3.15.150.0".into(),
+            icon: Some(r"C:\Windows\System32\notepad.exe".into()),
+            ..Default::default()
+        };
+        let kept = keep_newest_per_series(&[component, runnable]);
+        assert_eq!(kept.len(), 1);
+        assert!(installed::launch_path(&kept[0]).is_some());
     }
 
     #[test]

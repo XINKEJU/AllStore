@@ -416,9 +416,23 @@ impl Progress {
 pub fn open_folder(path: &str) {
     // Selects the file in Explorer without executing it — the low-risk
     // secondary action for users who want the installer file itself.
+    //
+    // The path must be quoted *inside* the `/select,` switch. Windows splits
+    // an unquoted `/select,C:\Program Files\App\app.exe` at the spaces and
+    // Explorer either opens nothing or falls back to the user's Documents
+    // folder — the reported "定位 always lands in Documents" bug. Quoting the
+    // whole switch (`"/select,C:\…"`) is no better: Explorer then treats the
+    // leading quote as part of the switch name. Only the path belongs in
+    // quotes. See the `open_folder_argument` test below.
     let _ = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{}", path))
+        .arg(open_folder_argument(path))
         .spawn();
+}
+
+/// Build the single Explorer argument that selects `path` even when it
+/// contains spaces. Pure so the quoting rule is testable without a shell.
+fn open_folder_argument(path: &str) -> String {
+    format!("/select,\"{}\"", path)
 }
 
 /// Launch a downloaded package through the shell. `ShellExecuteExW` respects
@@ -1959,6 +1973,23 @@ pub(crate) fn status_hit(st: &AppState, x: f32, y: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_folder_argument_quotes_only_the_path() {
+        // A space-bearing path used to be split by Explorer, which then opened
+        // Documents instead of the file's folder. The switch stays bare and
+        // the path alone is wrapped in quotes.
+        assert_eq!(
+            open_folder_argument(
+                r"C:\Program Files\JetBrains\IntelliJ IDEA 2026.2.2\bin\idea64.exe"
+            ),
+            r#"/select,"C:\Program Files\JetBrains\IntelliJ IDEA 2026.2.2\bin\idea64.exe""#
+        );
+        assert_eq!(
+            open_folder_argument(r"C:\Downloads\setup.exe"),
+            r#"/select,"C:\Downloads\setup.exe""#
+        );
+    }
 
     fn task(state: DlState, done: u64, total: u64) -> DlTask {
         DlTask {

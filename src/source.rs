@@ -1629,6 +1629,31 @@ mod tests {
         assert!(ffmpeg.is_empty(), "resurrected: {ffmpeg:?}");
     }
 
+    /// End-to-end check of the reported case. FFmpeg is a script-only
+    /// Chocolatey package: whether it is still unproven (catalog merged while
+    /// verification was in flight) or already judged unusable, it must never
+    /// reach the merged catalog — and therefore never reach the update list.
+    #[test]
+    #[ignore = "requires live network"]
+    fn diag_unverified_choco_row_never_reaches_the_catalog() {
+        let token = crate::net::register().expect("token registration");
+        let mut progress = |_, _| {};
+        let mut note = |_: &str| {};
+        let merged = catalog(&token, &mut progress, &mut note);
+        let choco_ffmpeg: Vec<&App> = merged
+            .apps
+            .iter()
+            .filter(|a| {
+                a.name.eq_ignore_ascii_case("FFmpeg")
+                    && a.source.as_deref() == Some(crate::choco::NAME)
+            })
+            .collect();
+        assert!(
+            choco_ffmpeg.is_empty(),
+            "unverified/unusable Chocolatey row leaked into the catalog: {choco_ffmpeg:?}"
+        );
+    }
+
     fn app(name: &str, url: &str) -> App {
         App {
             id: name.into(),

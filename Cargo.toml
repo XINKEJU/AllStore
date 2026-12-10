@@ -1,6 +1,6 @@
 [package]
 name = "allstore"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2024"
 description = "AllStore — a pure, lightweight native Windows app store client"
 authors = ["XINKEJU"]

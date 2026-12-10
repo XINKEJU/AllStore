@@ -60,14 +60,21 @@ fn id_of(app: &App) -> Option<&str> {
     app.dl_a.as_deref()?.strip_prefix("choco:")
 }
 
-/// Rows that are still worth showing: everything except packages that were
-/// *proven* to deliver nothing a double-click can run.
+/// Rows that are safe to show in the store and the update list.
+///
+/// Verification is progressive: the shelf holds ~240 packages and workers
+/// judge them a dozen at a time, saving verdicts as they go. A row with no
+/// verdict yet is *unproven*, not installable — most Chocolatey packages are
+/// script-only and will fail the moment somebody taps "update". Keeping such
+/// rows until the verdict lands leaks an update that can only end in the
+/// "no directly runnable installer" error. So only rows positively judged
+/// `Link` or `Embedded` are kept; unknown and unusable stay hidden.
 fn installable(apps: Vec<App>, verdicts: &Verdicts) -> Vec<App> {
     apps.into_iter()
         .filter(|a| {
-            !matches!(
+            matches!(
                 id_of(a).and_then(|id| verdicts.get(id)),
-                Some(Verdict::Unusable)
+                Some(Verdict::Link { .. }) | Some(Verdict::Embedded { .. })
             )
         })
         .collect()
@@ -968,7 +975,7 @@ mod tests {
     use crate::zip::stored_zip;
 
     #[test]
-    fn unusable_rows_are_not_installable() {
+    fn only_verified_installable_rows_are_kept() {
         let mut verdicts = Verdicts::new();
         verdicts.insert("ffmpeg".into(), Verdict::Unusable);
         verdicts.insert(
@@ -978,6 +985,14 @@ mod tests {
                 hash: None,
             },
         );
+        verdicts.insert(
+            "git".into(),
+            Verdict::Embedded {
+                package: "git".into(),
+            },
+        );
+        // `7zip` deliberately has no verdict: verification is progressive, so
+        // an unproven row must stay hidden just like a condemned one.
         let apps = vec![
             App {
                 id: "CTffmpeg".into(),
@@ -991,10 +1006,42 @@ mod tests {
                 dl_a: Some("choco:curl".into()),
                 ..Default::default()
             },
+            App {
+                id: "CTgit".into(),
+                name: "Git".into(),
+                dl_a: Some("choco:git".into()),
+                ..Default::default()
+            },
+            App {
+                id: "CT7zip".into(),
+                name: "7-Zip".into(),
+                dl_a: Some("choco:7zip".into()),
+                ..Default::default()
+            },
         ];
         let kept = installable(apps, &verdicts);
-        assert_eq!(kept.len(), 1);
+        assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].name, "curl");
+        assert_eq!(kept[1].name, "Git");
+    }
+
+    #[test]
+    fn unproven_rows_hide_until_a_verdict_lands() {
+        // The reported case: the catalog was merged while FFmpeg was still
+        // queued for verification, so it carried no verdict yet. Once the
+        // worker marks it unusable the row must still be absent — both the
+        // unknown and the unusable state must keep it out of the update list.
+        let apps = vec![App {
+            id: "CTffmpeg".into(),
+            name: "FFmpeg".into(),
+            dl_a: Some("choco:ffmpeg".into()),
+            ..Default::default()
+        }];
+        assert!(installable(apps.clone(), &Verdicts::new()).is_empty());
+
+        let mut verdicts = Verdicts::new();
+        verdicts.insert("ffmpeg".into(), Verdict::Unusable);
+        assert!(installable(apps, &verdicts).is_empty());
     }
 
     #[test]

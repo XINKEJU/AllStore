@@ -699,6 +699,25 @@ mod tests {
         }
     }
 
+    /// Dump the exact launch path the locate button receives for every card.
+    #[test]
+    #[ignore = "diagnostic: prints real installed launch paths"]
+    fn diag_locate_paths() {
+        let raw = installed::scan();
+        let apps = keep_newest_per_series(&raw);
+        println!("total cards: {}", apps.len());
+        for a in &apps {
+            let launch = installed::launch_path(a);
+            match &launch {
+                Some(p) => println!("LOCATE {:22} => {:?}", a.name, p),
+                None => println!(
+                    "NO-PATH {:22} icon={:?} loc={:?}",
+                    a.name, a.icon, a.location
+                ),
+            }
+        }
+    }
+
     fn app(name: &str, ver: &str) -> App {
         App {
             id: "L1".into(),

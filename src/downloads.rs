@@ -417,22 +417,25 @@ pub fn open_folder(path: &str) {
     // Selects the file in Explorer without executing it — the low-risk
     // secondary action for users who want the installer file itself.
     //
-    // The path must be quoted *inside* the `/select,` switch. Windows splits
-    // an unquoted `/select,C:\Program Files\App\app.exe` at the spaces and
-    // Explorer either opens nothing or falls back to the user's Documents
-    // folder — the reported "定位 always lands in Documents" bug. Quoting the
-    // whole switch (`"/select,C:\…"`) is no better: Explorer then treats the
-    // leading quote as part of the switch name. Only the path belongs in
-    // quotes. See the `open_folder_argument` test below.
+    // `/select,` and the path MUST be two separate arguments. On Windows
+    // `Command` quotes each argument independently: passing them as one
+    // string makes it emit `"/select,C:\Program Files\App\app.exe"` — a
+    // single quoted token whose switch name literally starts with a quote,
+    // which Explorer cannot parse, so it silently falls back to Documents.
+    // The reported "定位 always lands in Documents" bug came from exactly
+    // that. With two arguments Rust emits `/select, "C:\Program Files\..."`
+    // and Explorer selects the file correctly even when the path has spaces.
     let _ = std::process::Command::new("explorer.exe")
-        .arg(open_folder_argument(path))
+        .args(explorer_select_args(path))
         .spawn();
 }
 
-/// Build the single Explorer argument that selects `path` even when it
-/// contains spaces. Pure so the quoting rule is testable without a shell.
-fn open_folder_argument(path: &str) -> String {
-    format!("/select,\"{}\"", path)
+/// The two arguments Explorer needs. Kept separate on purpose: Windows
+/// `Command` quotes each argument on its own, and joining these into one
+/// string makes the whole `/select,C:\…` token get quoted — which Explorer
+/// cannot parse and answers by opening Documents.
+fn explorer_select_args(path: &str) -> [&str; 2] {
+    ["/select,", path]
 }
 
 /// Launch a downloaded package through the shell. `ShellExecuteExW` respects
@@ -1975,20 +1978,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn open_folder_argument_quotes_only_the_path() {
-        // A space-bearing path used to be split by Explorer, which then opened
-        // Documents instead of the file's folder. The switch stays bare and
-        // the path alone is wrapped in quotes.
-        assert_eq!(
-            open_folder_argument(
-                r"C:\Program Files\JetBrains\IntelliJ IDEA 2026.2.2\bin\idea64.exe"
-            ),
-            r#"/select,"C:\Program Files\JetBrains\IntelliJ IDEA 2026.2.2\bin\idea64.exe""#
-        );
-        assert_eq!(
-            open_folder_argument(r"C:\Downloads\setup.exe"),
-            r#"/select,"C:\Downloads\setup.exe""#
-        );
+    fn explorer_select_keeps_switch_and_path_as_separate_args() {
+        // Joining these into a single `/select,C:\Program Files\...` string is
+        // the bug: Windows then quotes the entire token and Explorer opens
+        // Documents. They must stay as two args so only the path is quoted.
+        let path = r"C:\Program Files\JetBrains\IntelliJ IDEA 2026.2.2\bin\idea64.exe";
+        let args = explorer_select_args(path);
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "/select,");
+        assert_eq!(args[1], path);
+        // The switch must never absorb the path.
+        assert!(!args[0].contains("Program Files"));
     }
 
     fn task(state: DlState, done: u64, total: u64) -> DlTask {

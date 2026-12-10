@@ -180,12 +180,28 @@ fn major_of(v: &str) -> Option<u64> {
 /// answer is the in-line version, even when it means no update today.
 ///
 /// Patch-level claims are untouched (`158.0.8000` → `158.0.8127.59` still
-/// counts), and an app that only a community feed carries keeps its updates.
+/// counts). A whole-major jump is held back whenever a first-party shelf
+/// carries the product, even under a sibling label; only apps no first-party
+/// feed carries keep mirror-only major updates.
+/// True when a first-party shelf carries the product at all, even under a
+/// sibling label such as "Google Chrome Canary". A mirror is trusted with a
+/// whole-major jump only when nobody else sells the product: if a vendor
+/// channel exists but has not moved to the new major, the mirror is describing
+/// a build that has not reached the stable track.
+fn first_party_covers(name: &str, catalog: &[App], catalog_norm: &[String]) -> bool {
+    catalog.iter().zip(catalog_norm).any(|(a, n)| {
+        !community_source(a)
+            && (n == name || n.strip_prefix(name).is_some_and(|r| r.starts_with(' ')))
+    })
+}
+
 fn hold_back_major_jump(
     best: Option<usize>,
     best_store: Option<usize>,
     current: &str,
+    current_norm: &str,
     catalog: &[App],
+    catalog_norm: &[String],
 ) -> Option<usize> {
     let b = best?;
     if !community_source(&catalog[b]) {
@@ -199,16 +215,22 @@ fn hold_back_major_jump(
     if claimed_major <= installed_major {
         return best;
     }
-    let Some(store) = best_store else { return best };
-    let store_version = catalog[store].version.as_deref().unwrap_or("");
-    if major_of(store_version) != Some(installed_major) {
-        return best;
+    if let Some(store) = best_store {
+        let store_version = catalog[store].version.as_deref().unwrap_or("");
+        if major_of(store_version) == Some(installed_major) {
+            return Some(store);
+        }
     }
-    net::log(&format!(
-        "UPDATE hold name={} community={} store={}",
-        catalog[b].name, claimed, store_version
-    ));
-    Some(store)
+    // No first-party row at the installed major. If the vendor's shelf has
+    // this product at all — even as a Canary sibling — hold the mirror back.
+    if first_party_covers(current_norm, catalog, catalog_norm) {
+        net::log(&format!(
+            "UPDATE hold name={} community={} vendor has no stable {}",
+            catalog[b].name, claimed, installed_major
+        ));
+        return None;
+    }
+    best
 }
 
 /// Pure function so the matching rules can be exercised without network or
@@ -273,7 +295,14 @@ pub fn match_updates(catalog: &[App], local: &[Installed]) -> Vec<UpdateItem> {
                 best_store = Some(ci);
             }
         }
-        best_for_local[li] = hold_back_major_jump(best, best_store, &l.version, catalog);
+        best_for_local[li] = hold_back_major_jump(
+            best,
+            best_store,
+            &l.version,
+            &local_norm[li],
+            catalog,
+            &catalog_norm,
+        );
     }
 
     // Group by catalog row, keeping the newest local version seen for it.
@@ -460,6 +489,20 @@ mod tests {
         let out = match_updates(&catalog, &local);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].latest, "25.01");
+    }
+
+    /// The reported case: Lenovo carries only Chrome Canary, so there is no
+    /// stable store row at the installed major to hold Chocolatey's 159 back.
+    #[test]
+    fn community_major_jump_is_held_back_by_a_sibling_store_row() {
+        let mut canary = app("Google Chrome Canary", "161.0.8199.2", "lenovo");
+        canary.source = Some("联想".into());
+        let mut choco = app("Google Chrome", "159.0.8154.59", "choco");
+        choco.source = Some("Chocolatey".into());
+        let catalog = vec![canary, choco];
+        let local = vec![installed("Google Chrome", "158.0.8127.108")];
+        let out = match_updates(&catalog, &local);
+        assert!(out.is_empty(), "offered: {out:?}");
     }
 
     /// When the first-party feeds have moved to the new major, it is a real

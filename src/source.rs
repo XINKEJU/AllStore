@@ -1095,6 +1095,10 @@ struct GhSeed {
     name: String,
     cat: String,
     desc: String,
+    /// Release tag recorded when the shelf was curated. Without it a
+    /// GitHub row can never take part in update matching.
+    #[serde(default)]
+    version: Option<String>,
 }
 
 const GH_SEEDS: &str = include_str!("../assets/github.json");
@@ -1102,12 +1106,18 @@ const GH_SEEDS: &str = include_str!("../assets/github.json");
 fn github() -> Result<Vec<App>, String> {
     let seeds: Vec<GhSeed> =
         serde_json::from_str(GH_SEEDS).map_err(|e| format!("内置开源清单损坏：{}", e))?;
+    let cache = GhCache::load();
     let mut out = Vec::with_capacity(seeds.len());
     for s in seeds {
         let owner = s.repo.split('/').next().unwrap_or("").to_string();
         out.push(App {
             id: format!("G{:016x}", hash(&s.repo)),
             name: s.name,
+            // The curated seed already carries a release tag. Prefer a
+            // freshly resolved one from the download cache, then fall back
+            // to the seed so every GitHub row can take part in matching.
+            version: gh_cached_version(&cache, &s.repo)
+                .or_else(|| s.version.as_deref().and_then(version_from_tag)),
             // The organisation avatar is the closest thing GitHub has to a
             // project logo. Ask the avatar CDN directly: `github.com/<owner>.png`
             // is a 302 pointer to this same host, and on networks where the
@@ -1320,6 +1330,25 @@ impl GhCache {
             let _ = crate::persist::atomic_write(&p, &s);
         }
     }
+}
+
+/// Release tags are written as `v1.19.0`; the comparator strips that marker
+/// itself, but normalising here keeps catalog rows consistent across sources.
+fn version_from_tag(tag: &str) -> Option<String> {
+    let t = tag.trim();
+    let t = t.strip_prefix(['v', 'V']).unwrap_or(t).trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// A resolved installer's tag is fresher than the compiled-in seed. Expired
+/// entries are ignored so a long-since-replaced resolution cannot pin a row
+/// to an old build.
+fn gh_cached_version(cache: &GhCache, repo: &str) -> Option<String> {
+    let entry = cache.items.get(repo)?;
+    if now_secs().saturating_sub(entry.ts) >= GH_TTL {
+        return None;
+    }
+    version_from_tag(&entry.tag)
 }
 
 fn gh_headers() -> [(&'static str, String); 2] {
@@ -2105,6 +2134,31 @@ mod tests {
             row.logo_url(),
             Some("https://avatars.githubusercontent.com/ip7z?size=256")
         );
+    }
+
+    #[test]
+    fn github_rows_carry_release_versions() {
+        let seeds: Vec<GhSeed> = serde_json::from_str(GH_SEEDS).expect("内置清单可解析");
+        assert_eq!(seeds.len(), 200);
+        assert!(
+            seeds
+                .iter()
+                .all(|s| s.version.as_deref().is_some_and(|v| !v.is_empty())),
+            "a seed without a tag can never join update matching"
+        );
+        let rows = github().expect("内置清单可用");
+        let localsend = rows
+            .iter()
+            .find(|r| r.name == "LocalSend")
+            .expect("LocalSend 在清单里");
+        assert_eq!(localsend.version.as_deref(), Some("1.19.0"));
+    }
+
+    #[test]
+    fn release_tags_drop_the_leading_v() {
+        assert_eq!(version_from_tag("v1.19.0").as_deref(), Some("1.19.0"));
+        assert_eq!(version_from_tag("  V26.06 ").as_deref(), Some("26.06"));
+        assert_eq!(version_from_tag("").as_deref(), None);
     }
 
     /// Release pages mix installers with signatures, deltas, ARM builds and

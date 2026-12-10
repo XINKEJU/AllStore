@@ -672,7 +672,25 @@ fn restore_thin_sources(
             net::log(&format!(
                 "SOURCE {name} thin apps={live} snapshot={snapshot} restoring"
             ));
-            out.extend(cache.apps.iter().filter(|a| a.origin() == *name).cloned());
+            let rows: Vec<App> = cache
+                .apps
+                .iter()
+                .filter(|a| a.origin() == *name)
+                .cloned()
+                .collect();
+            // A verified shelf is legitimately much smaller than its old
+            // snapshot: most community packages are scripts, not installers.
+            // Keep the top-up, but never bring back a row already judged
+            // unusable — it would reappear as an update that can only fail.
+            let rows = if *name == CHOCO {
+                crate::choco::usable_from_snapshot(rows)
+            } else {
+                rows
+            };
+            if rows.is_empty() {
+                continue;
+            }
+            out.extend(rows);
             fixed += 1;
         }
     }
@@ -1593,6 +1611,23 @@ fn hash(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Diagnostic against the real shelves: a package judged unusable must
+    /// stay out even when the thin-source top-up runs.
+    #[test]
+    #[ignore = "requires live network"]
+    fn diag_thin_restore_keeps_unusable_rows_out() {
+        let token = crate::net::register().expect("token registration");
+        let mut progress = |_, _| {};
+        let mut note = |_: &str| {};
+        let merged = catalog(&token, &mut progress, &mut note);
+        let ffmpeg: Vec<&App> = merged
+            .apps
+            .iter()
+            .filter(|a| a.name.eq_ignore_ascii_case("FFmpeg"))
+            .collect();
+        assert!(ffmpeg.is_empty(), "resurrected: {ffmpeg:?}");
+    }
 
     fn app(name: &str, url: &str) -> App {
         App {

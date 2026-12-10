@@ -73,6 +73,17 @@ fn installable(apps: Vec<App>, verdicts: &Verdicts) -> Vec<App> {
         .collect()
 }
 
+/// Apply the shelf's verdicts to rows from an older snapshot. A thin feed is
+/// often *legitimately* small — most Chocolatey packages are scripts, not
+/// installers — so topping it up must not resurrect a row verification already
+/// removed. Called by the catalog merge, which has no access to the verdicts.
+pub fn usable_from_snapshot(apps: Vec<App>) -> Vec<App> {
+    let verdicts = load_cache()
+        .map(|(_, _, verdicts)| verdicts)
+        .unwrap_or_default();
+    installable(apps, &verdicts)
+}
+
 /// Rows from the shelf already on disk, when it is still fresh.
 ///
 /// Verification may still be in progress — the rows it has already condemned
@@ -955,6 +966,36 @@ fn save_cache(apps: &[App], verdicts: &Verdicts) {
 mod tests {
     use super::*;
     use crate::zip::stored_zip;
+
+    #[test]
+    fn unusable_rows_are_not_installable() {
+        let mut verdicts = Verdicts::new();
+        verdicts.insert("ffmpeg".into(), Verdict::Unusable);
+        verdicts.insert(
+            "curl".into(),
+            Verdict::Link {
+                url: "https://example.test/curl.exe".into(),
+                hash: None,
+            },
+        );
+        let apps = vec![
+            App {
+                id: "CTffmpeg".into(),
+                name: "FFmpeg".into(),
+                dl_a: Some("choco:ffmpeg".into()),
+                ..Default::default()
+            },
+            App {
+                id: "CTcurl".into(),
+                name: "curl".into(),
+                dl_a: Some("choco:curl".into()),
+                ..Default::default()
+            },
+        ];
+        let kept = installable(apps, &verdicts);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "curl");
+    }
 
     #[test]
     #[ignore = "requires live network"]

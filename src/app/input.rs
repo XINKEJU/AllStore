@@ -84,9 +84,9 @@ impl AppState {
         self.loading = false;
         self.set_scroll(0);
         self.status = if n == 0 {
-            format!("本地目录没有「{}」  ·  回车联网搜索  ·  Esc 清空", kw)
+            format!("本地无「{}」 ·  回车联网搜索", kw)
         } else {
-            format!("本地匹配 {} 个  ·  按回车联网搜索更多", n)
+            format!("本地匹配 {} 个 ·  回车联网搜索", n)
         };
         self.invalidate();
     }

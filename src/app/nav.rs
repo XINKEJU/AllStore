@@ -390,11 +390,7 @@ impl AppState {
         if self.token.is_empty() {
             self.set_apps_opts(local, &item.label, true);
             self.loading = false;
-            self.status = format!(
-                "「{}」·  已显示本地 {} 款  ·  联网后补全…",
-                item.label,
-                self.apps.len()
-            );
+            self.status = format!("「{}」 ·  本地 {} 款", item.label, self.apps.len());
             return;
         }
         if local.is_empty() {
@@ -404,11 +400,7 @@ impl AppState {
         } else {
             self.set_apps_opts(local, &item.label, true);
             self.loading = true;
-            self.status = format!(
-                "「{}」·  已显示本地 {} 款  ·  正在补全…",
-                item.label,
-                self.apps.len()
-            );
+            self.status = format!("「{}」 ·  本地 {} 款", item.label, self.apps.len());
         }
         let h = self.hwnd_usize();
         let token = self.token.clone();
@@ -524,7 +516,7 @@ impl AppState {
         self.field = None;
         self.bump_page();
         self.refresh_diagnostics();
-        self.status = "设置  ·  修改立即保存到本机".into();
+        self.status = "设置".into();
         self.invalidate();
     }
 
@@ -592,7 +584,7 @@ impl AppState {
         self.detail_index = idx;
         self.detail_extra = None;
         self.set_scroll(0);
-        self.status = "应用详情  ·  已装应用可直接打开，也可重新下载安装包".into();
+        self.status = "应用详情".into();
         self.invalidate();
         let h = self.hwnd_usize();
         let token = self.token.clone();
@@ -600,7 +592,7 @@ impl AppState {
         if !self.apps[idx].has_remote_detail() {
             // Only the Lenovo API has a details endpoint. For other sources
             // the list metadata is the truth; asking would just log an error.
-            self.status = "应用详情  ·  信息来自应用目录".into();
+            self.status = "应用详情".into();
             self.invalidate();
             return;
         }
@@ -656,10 +648,7 @@ impl AppState {
                     } else {
                         format!("（{}）", info.version)
                     };
-                    self.status = format!(
-                        "{} 已在本机安装{}  ·  如需安装包，请在详情页点「重新下载」",
-                        app.name, v
-                    );
+                    self.status = format!("{} 已安装{}", app.name, v);
                 }
                 self.invalidate();
                 return;
@@ -679,10 +668,7 @@ impl AppState {
         if let Some(pid) = url.strip_prefix("store:") {
             match crate::store::open_page(pid) {
                 Ok(()) => {
-                    self.status = format!(
-                        "「{}」由微软商店安装  ·  装好后这里会自动变成「打开」",
-                        app.name
-                    );
+                    self.status = format!("已打开 {} 的微软商店页面", app.name);
                     self.store_watch = Some((
                         app.name.clone(),
                         Instant::now() + Duration::from_secs(600),
@@ -713,7 +699,7 @@ impl AppState {
             Launch::Store(folder) => {
                 self.status = match crate::appx::launch(folder) {
                     Ok(()) => format!("已启动 {}", name),
-                    Err(e) => format!("无法启动 {}：{}  ·  可在开始菜单里打开", name, e),
+                    Err(e) => format!("无法启动 {}：{}", name, e),
                 };
             }
             Launch::Exe(path) => {
@@ -723,7 +709,7 @@ impl AppState {
                 }
                 self.status = match cmd.spawn() {
                     Ok(_) => format!("已启动 {}", name),
-                    Err(e) => format!("无法启动 {}：{}  ·  可在详情页重新下载安装包", name, e),
+                    Err(e) => format!("无法启动 {}：{}", name, e),
                 };
             }
         }

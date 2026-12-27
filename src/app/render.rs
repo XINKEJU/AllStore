@@ -213,17 +213,17 @@ fn paint_card(
         let status = match task.state {
             DlState::Downloading => format!("{}  ·  下载中", task.pct),
             DlState::Queued => "等待下载…".into(),
-            DlState::Paused => format!("{}  ·  已暂停，点击继续", task.pct),
-            DlState::Done if task.note.is_some() => "已下载  ·  安全校验通过".into(),
-            DlState::Done if a.portable => "已下载  ·  点击打开位置".into(),
-            DlState::Done => "已下载  ·  点击安装".into(),
+            DlState::Paused => format!("已暂停  ·  {}", task.pct),
+            DlState::Done if task.note.is_some() => "已下载  ·  校验通过".into(),
+            DlState::Done if a.portable => "已下载  ·  便携包".into(),
+            DlState::Done => "已下载  ·  待安装".into(),
             DlState::Failed => task
                 .error
                 .as_deref()
                 .filter(|e| !e.is_empty())
                 .map(|e| format!("失败：{}", e))
-                .unwrap_or_else(|| "下载失败，可重试".into()),
-            DlState::Canceled => "已取消，可重试".into(),
+                .unwrap_or_else(|| "下载失败".into()),
+            DlState::Canceled => "已取消".into(),
         };
         gfx.text(
             &status,
@@ -249,7 +249,7 @@ fn paint_card(
         // would be a guess. Keep it short: the status line clips to the
         // card's third row.
         let status = if in_store {
-            format!("已安装{}  ·  商店版", version)
+            format!("已安装{}  ·  微软商店", version)
         } else if info.outdated {
             format!("已安装{}  ·  有新版本", version)
         } else {
@@ -269,15 +269,15 @@ fn paint_card(
             },
         );
     } else {
-        // A portable package is delivered as a file, not installed; saying
-        // "安全下载" here would promise a step that never comes. A packaged
-        // Store app is installed by the Store client itself.
+        // Short source labels: a portable package is delivered as a file, a
+        // packaged Store app is installed by the Store client itself, and
+        // everything else is served from the vendor's own direct link.
         let caption = if a.portable {
-            "便携包  ·  保存到下载目录"
+            "便携包"
         } else if a.is_store_row() {
-            "微软商店  ·  由商店安装"
+            "微软商店"
         } else {
-            "官方目录  ·  安全下载"
+            "官方直链"
         };
         gfx.text(caption, AppState::card_status_rect(card), 11, false, p.sub);
     }
@@ -548,7 +548,7 @@ impl AppState {
                 .map(html_to_text)
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| a.map(|x| x.subtitle()))
-                .unwrap_or_else(|| "暂无应用简介。".into());
+                .unwrap_or_else(|| "暂无简介".into());
             let wn = d
                 .and_then(|x| x.what_new.as_deref())
                 .map(html_to_text)
@@ -934,17 +934,10 @@ impl AppState {
         }
         self.gfx.text(
             "AllStore",
-            gfx::rect(68.0, 12.0, 240.0, 38.0),
+            gfx::rect(68.0, 22.0, 240.0, 50.0),
             17,
             true,
             p.text,
-        );
-        self.gfx.text(
-            "发现 · 获取 · 更新",
-            gfx::rect(68.0, 36.0, 240.0, 58.0),
-            10,
-            false,
-            p.sub,
         );
 
         let sr = self.search_box_rect();
@@ -968,7 +961,7 @@ impl AppState {
             // real caret at the left edge instead of "placeholder + caret".
             if !self.focus_search {
                 self.gfx
-                    .text("搜索店内应用  ·  Ctrl+F", text_r, 13, false, p.sub);
+                    .text("搜索应用  ·  Ctrl+F", text_r, 13, false, p.sub);
             }
         } else {
             if self.search_select_all {
@@ -1553,9 +1546,9 @@ impl AppState {
                 p.text,
             );
             let note = if let Some(e) = &self.load_error {
-                format!("{}  ·  检查网络后重试", e)
+                e.clone()
             } else {
-                "换个关键词试试，或从左侧选择一个分类".to_string()
+                "无匹配结果".to_string()
             };
             self.gfx.text(
                 &note,
@@ -1717,13 +1710,13 @@ impl AppState {
                 .and_then(|a| self.task_for(&a.name))
                 .and_then(|t| t.note.as_deref());
             let caption = if *state == DlState::Done && signature_note.is_some() {
-                "已下载  ·  安全校验通过".to_string()
+                "已下载  ·  校验通过".to_string()
             } else if *state == DlState::Done && self.detail_portable() {
-                "已下载  ·  便携包，点击右侧打开所在文件夹".to_string()
+                "已下载  ·  便携包".to_string()
             } else if *state == DlState::Done {
-                "已下载  ·  点击「安装」运行安装包".to_string()
+                "已下载  ·  待安装".to_string()
             } else {
-                format!("{}  ·  进度已同步到下载管理", pct)
+                format!("下载中 {}", pct)
             };
             self.gfx.text(
                 &caption,
@@ -1743,11 +1736,11 @@ impl AppState {
                 format!(" {}", info.version)
             };
             let text = if matches!(info.launch, Some(Launch::Store(_))) {
-                format!("本机已安装{}  ·  微软商店应用，可直接打开", v)
+                format!("已安装{}  ·  微软商店", v)
             } else if info.outdated {
-                format!("本机已安装{}  ·  有新版本，点击右侧下载新版", v)
+                format!("已安装{}  ·  有新版本", v)
             } else {
-                format!("本机已安装{}  ·  已是最新", v)
+                format!("已安装{}  ·  已是最新", v)
             };
             self.gfx.text(
                 &text,
@@ -1763,16 +1756,9 @@ impl AppState {
                 },
             );
         } else if self.detail_in_store() {
-            self.gfx.text(
-                "由微软商店安装  ·  装好后这里会自动变成「打开」",
-                hint,
-                11,
-                false,
-                p.sub,
-            );
+            self.gfx.text("由微软商店安装", hint, 11, false, p.sub);
         } else {
-            self.gfx
-                .text("获取后保存到下载目录", hint, 11, false, p.sub);
+            self.gfx.text("保存到下载目录", hint, 11, false, p.sub);
         }
         let label = match task.as_ref().map(|t| t.0) {
             Some(DlState::Downloading | DlState::Queued) => "暂停",

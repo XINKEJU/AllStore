@@ -111,7 +111,7 @@ impl AppState {
         Some(gfx::rect(x0, top, x1, top + ROW_H))
     }
 
-    /// Four fixed slots, right-aligned: [更新] [打开] [定位] [卸载]. The update
+    /// Four fixed slots, right-aligned: 「更新」「打开」「定位」「卸载」. The update
     /// slot is only hit-tested when the row actually has one.
     pub(crate) fn lib_buttons(r: D2D_RECT_F) -> [D2D_RECT_F; 4] {
         // 58 px is enough for the two-character labels at 13 px and leaves the
@@ -144,15 +144,9 @@ impl AppState {
         let sub = if total == 0 {
             "尚未扫描到已安装软件".to_string()
         } else if updatable > 0 {
-            format!(
-                "{} 个已安装  ·  {} 个可更新  ·  含商店目录之外的软件",
-                total, updatable
-            )
+            format!("{} 个已安装  ·  {} 个可更新", total, updatable)
         } else {
-            format!(
-                "{} 个已安装  ·  全部为最新  ·  只在本机读取，不上传任何数据",
-                total
-            )
+            format!("{} 个已安装  ·  全部为最新", total)
         };
         self.gfx.text(
             &sub,
@@ -187,7 +181,7 @@ impl AppState {
             );
             self.gfx.outline(card, 16.0, p.accent.with_alpha(0.18), 0.9);
             self.gfx.text(
-                "还没有可显示的软件",
+                "未扫描到已安装软件",
                 gfx::rect(
                     card.left + 28.0,
                     card.top + 24.0,
@@ -197,18 +191,6 @@ impl AppState {
                 17,
                 true,
                 p.text,
-            );
-            self.gfx.text(
-                "点「刷新列表」重新读取本机卸载项",
-                gfx::rect(
-                    card.left + 28.0,
-                    card.top + 62.0,
-                    card.right - 28.0,
-                    card.top + 92.0,
-                ),
-                12,
-                false,
-                p.sub,
             );
             return;
         }
@@ -392,7 +374,7 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, i: usize) {
     if kind == HIT_LIB_REFRESH {
         st.background_local_scan();
         st.rebuild_library();
-        st.status = format!("正在后台刷新本机软件  ·  当前 {} 个", st.lib_rows.len());
+        st.status = format!("正在刷新本机软件  ·  当前 {} 个", st.lib_rows.len());
         st.invalidate();
         return;
     }
@@ -446,7 +428,7 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, i: usize) {
             }
             match run_uninstaller(&cmd) {
                 Ok(()) => {
-                    st.status = format!("已启动 {} 的卸载程序，完成后可点「刷新列表」", row.name);
+                    st.status = format!("已启动 {} 的卸载程序", row.name);
                 }
                 Err(e) => {
                     st.status = format!("无法启动卸载程序：{}", e);

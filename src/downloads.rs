@@ -667,7 +667,7 @@ impl AppState {
             }
             post(hwnd, WM_APP_INSTALL_DONE, Payload::InstallDone);
         });
-        self.status = format!("已启动 {} 的安装程序  ·  安装完成后会自动刷新列表", name);
+        self.status = format!("已启动 {} 的安装程序", name);
         self.invalidate();
     }
 
@@ -841,7 +841,7 @@ impl AppState {
             .filter(|t| t.state == DlState::Queued)
             .count();
         if waiting > 0 {
-            self.status = format!("{} 个下载正在排队，完成后自动开始", waiting);
+            self.status = format!("{} 个下载排队中", waiting);
             self.invalidate();
         }
     }
@@ -1100,7 +1100,7 @@ impl AppState {
             t.stopping = true;
             t.speed = 0.0;
             t.disk_speed = 0.0;
-            self.status = format!("已暂停 {}，进度已保存，可稍后继续", name);
+            self.status = format!("已暂停 {}，进度已保存", name);
             self.save_downloads();
             self.pump();
             self.invalidate();
@@ -1195,7 +1195,7 @@ impl AppState {
                 t.total = 0;
                 // Failed (not Queued) so `start_task` does not short-circuit.
                 t.state = DlState::Failed;
-                self.status = format!("已为 {} 找到替代下载地址，正在重试…", name);
+                self.status = format!("已切换 {} 的下载地址，正在重试…", name);
                 self.start_task(id);
                 self.invalidate();
             }
@@ -1652,7 +1652,7 @@ impl AppState {
         );
         if peak <= 0.0 {
             self.gfx.center_text(
-                "开始下载后，这里会显示最近 36 秒的网络与写盘速度",
+                "暂无速度数据",
                 gfx::rect(
                     graph.left,
                     graph.top + 18.0,
@@ -1665,7 +1665,7 @@ impl AppState {
             );
         }
         self.gfx.text(
-            "每 0.5 秒采样  ·  柱为瞬时速度（网络 / 写盘），折线为平滑趋势  ·  仅在本机统计",
+            "采样间隔 0.5 秒  ·  折线为平滑趋势",
             gfx::rect(l, t + 150.0, r, t + 166.0),
             10,
             false,
@@ -1685,15 +1685,12 @@ impl AppState {
         );
         let sub = if active > 0 {
             format!(
-                "{} 个任务进行中  ·  共 {} 个任务  ·  文件保存在下载目录",
+                "{} 个任务进行中  ·  共 {} 个任务",
                 active,
                 self.downloads.len()
             )
         } else {
-            format!(
-                "共 {} 个任务  ·  完成后点「安装」运行安装包，或「打开位置」查看文件",
-                self.downloads.len()
-            )
+            format!("共 {} 个任务", self.downloads.len())
         };
         self.gfx.text(
             &sub,
@@ -1724,18 +1721,11 @@ impl AppState {
                 p.accent_soft,
             );
             self.gfx.center_text(
-                "还没有下载任务",
-                gfx::rect(NAV_W + PAD, top + 14.0, w - PAD, top + 56.0),
+                "下载队列为空",
+                gfx::rect(NAV_W + PAD, top + 30.0, w - PAD, top + 74.0),
                 17,
                 true,
                 p.text,
-            );
-            self.gfx.center_text(
-                "在应用卡片或详情页点「获取」，这里会实时显示进度、速度和剩余大小",
-                gfx::rect(NAV_W + PAD, top + 56.0, w - PAD, top + 94.0),
-                12,
-                false,
-                p.sub,
             );
             return;
         }
@@ -1834,7 +1824,7 @@ impl AppState {
                     if t.total > 0 {
                         s.push_str(&format!(" / {}", fmt_size(t.total)));
                     }
-                    s.push_str("  ·  进度已保存，可继续");
+                    s.push_str("  ·  可继续");
                     (s, p.sub)
                 }
                 DlState::Canceled => ("已取消下载".to_string(), p.sub),

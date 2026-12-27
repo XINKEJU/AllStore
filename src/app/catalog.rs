@@ -419,16 +419,12 @@ impl AppState {
                 self.apps.len()
             ),
             None if self.sources.len() > 1 => format!(
-                "{}  ·  {} 个来源  ·  共 {} 款应用  ·  无广告 · 不收集使用数据",
+                "{}  ·  {} 个来源  ·  共 {} 款应用",
                 title,
                 self.sources.len(),
                 self.apps.len()
             ),
-            None => format!(
-                "{}  ·  共 {} 款应用  ·  无广告 · 不收集使用数据",
-                title,
-                self.apps.len()
-            ),
+            None => format!("{}  ·  共 {} 款应用", title, self.apps.len()),
         };
         self.queue_icons();
         if animate {

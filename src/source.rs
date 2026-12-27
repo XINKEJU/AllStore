@@ -1,6 +1,6 @@
 //! Catalog aggregation across several independent software sources.
 //!
-//! Every feed is normalised into [`model::App`] so the cards, the update
+//! Every feed is normalised into [`crate::model::App`] so the cards, the update
 //! matcher and the downloader never need to know where an entry came from.
 //! Three kinds are supported:
 //!

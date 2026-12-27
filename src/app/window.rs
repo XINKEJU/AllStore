@@ -831,9 +831,9 @@ impl AppState {
                     None
                 };
                 self.status = if self.catalog_all.is_empty() {
-                    format!("连接失败：{}（可在下方重试）", e)
+                    format!("连接失败：{}", e)
                 } else {
-                    format!("后台刷新失败（{}），正在显示本地缓存目录", e)
+                    format!("刷新失败：{}，显示本地缓存", e)
                 };
                 self.invalidate();
             }
@@ -1012,15 +1012,12 @@ impl AppState {
                         .is_some_and(|i| matches!(i.launch, Some(Launch::Store(_))))
                 {
                     self.store_watch = None;
-                    self.status = format!("「{}」已安装完成  ·  现在可以直接打开", name);
+                    self.status = format!("{} 安装完成", name);
                     crate::toast::notify("安装完成", &format!("{} 已通过微软商店安装", name));
                     self.invalidate();
                 }
                 if changed && self.mode == Mode::Updates && !self.update_checking {
-                    self.status = format!(
-                        "本机版本已更新  ·  现有 {} 个可更新应用",
-                        self.updates.len()
-                    );
+                    self.status = format!("已更新  ·  {} 个可更新应用", self.updates.len());
                 }
                 if changed {
                     self.invalidate();
@@ -1095,10 +1092,10 @@ impl AppState {
                 // Wi-Fi coming back is exactly the moment a stale list is
                 // worth refreshing, and the moment the user expects it to be.
                 if now_online {
-                    self.status = "网络已恢复  ·  正在检查更新…".into();
+                    self.status = "网络已恢复".into();
                     self.start_update_check_quiet();
                 } else {
-                    self.status = "网络已断开  ·  继续显示上次缓存的目录".into();
+                    self.status = "网络已断开  ·  显示本地缓存".into();
                 }
                 self.invalidate();
             }

@@ -88,7 +88,7 @@ pub fn run_update_check(force: bool) -> i32 {
         }
         if fresh > 0 {
             let body = if fresh == n {
-                format!("发现 {n} 个可更新应用，红点已标在桌面图标上")
+                format!("发现 {n} 个可更新应用")
             } else {
                 format!("新增 {fresh} 个可更新应用，共 {n} 个待更新")
             };

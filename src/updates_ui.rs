@@ -935,7 +935,7 @@ impl AppState {
         }
         if self.token.is_empty() {
             if announce {
-                self.status = "仍在初始化，请稍候再检查更新".into();
+                self.status = "目录尚未加载完成".into();
                 self.invalidate();
             }
             return;
@@ -945,7 +945,7 @@ impl AppState {
         self.last_check_attempt = Instant::now();
         self.update_progress = (0, 1);
         if announce {
-            self.status = "正在检查软件更新（只在本机比对，不上传任何数据）…".into();
+            self.status = "正在检查软件更新…".into();
             self.invalidate();
         }
         let h = self.hwnd_usize();
@@ -1004,9 +1004,9 @@ impl AppState {
                     let announced = if quiet { fresh } else { n };
                     if announced > 0 {
                         let body = if announced == n {
-                            format!("发现 {n} 个可更新应用，可在更新中心查看")
+                            format!("发现 {n} 个可更新应用")
                         } else {
-                            format!("新增 {announced} 个可更新应用，可在更新中心查看")
+                            format!("新增 {announced} 个可更新应用")
                         };
                         crate::toast::notify("软件更新检查完成", &body);
                     }
@@ -1125,10 +1125,7 @@ impl AppState {
         self.ignored_view = !self.ignored_view;
         self.scroll = 0;
         self.status = if self.ignored_view {
-            format!(
-                "已忽略 {} 项  ·  点「恢复」重新接收更新提醒",
-                self.ignored.len()
-            )
+            format!("已忽略 {} 项", self.ignored.len())
         } else {
             format!("软件更新  ·  {} 个可更新", self.updates.len())
         };
@@ -1201,29 +1198,14 @@ impl AppState {
         // window; use short wording there instead of ellipsis clipping.
         let narrow = w < 1000.0;
         let sub = if viewing_ignored {
-            if narrow {
-                format!("{} 项已忽略  ·  点「恢复」重新提醒", rows.len())
-            } else {
-                format!("{} 项已忽略  ·  恢复后将重新出现在更新列表", rows.len())
-            }
+            format!("{} 项已忽略", rows.len())
         } else if self.update_checking {
-            if narrow {
-                format!(
-                    "正在检查… {}/{}",
-                    self.update_progress.0, self.update_progress.1
-                )
-            } else {
-                format!(
-                    "正在检查… {}/{}（只在本机比对）",
-                    self.update_progress.0, self.update_progress.1
-                )
-            }
+            format!(
+                "正在检查… {}/{}",
+                self.update_progress.0, self.update_progress.1
+            )
         } else if self.update_checked_at == 0 {
-            if narrow {
-                "点击「检查更新」扫描本机".to_string()
-            } else {
-                "尚未检查  ·  点击「检查更新」扫描本机已安装软件".to_string()
-            }
+            "尚未检查".to_string()
         } else {
             let ago = update::now().saturating_sub(self.update_checked_at);
             let when = if ago < 60 {
@@ -1234,13 +1216,9 @@ impl AppState {
                 format!("{} 小时前", ago / 3600)
             };
             if narrow {
-                format!("{} 个可更新  ·  {}检查", self.updates.len(), when)
+                format!("{} 个可更新  ·  {}", self.updates.len(), when)
             } else {
-                format!(
-                    "{} 个可更新  ·  上次检查 {}  ·  只在本机比对",
-                    self.updates.len(),
-                    when
-                )
+                format!("{} 个可更新  ·  上次检查 {}", self.updates.len(), when)
             }
         };
         self.gfx.text(
@@ -1351,9 +1329,9 @@ impl AppState {
                 p.text,
             );
             let empty_note = if viewing_ignored {
-                "点「忽略」跳过的软件会列在这里，随时可以恢复更新提醒".to_string()
+                "暂无忽略项".to_string()
             } else if self.update_checked_at == 0 {
-                "检查更新会比对商店目录与本机已安装软件，全程在本地完成".to_string()
+                "尚未检查".to_string()
             } else {
                 let ago = update::now().saturating_sub(self.update_checked_at);
                 let when = if ago < 60 {
@@ -1363,7 +1341,7 @@ impl AppState {
                 } else {
                     format!("{} 小时前", ago / 3600)
                 };
-                format!("{}检查完成 · 本机软件均为最新 · 全程在本机完成", when)
+                format!("{}检查完成 · 本机软件均为最新", when)
             };
             self.gfx.text(
                 &empty_note,
@@ -1423,9 +1401,9 @@ impl AppState {
             );
             let mut version_line = if viewing_ignored {
                 if u.latest.is_empty() {
-                    "已忽略更新提示  ·  点「恢复」重新接收提醒".to_string()
+                    "已忽略更新".to_string()
                 } else {
-                    format!("商店版本 {}  ·  已忽略更新提示", u.latest)
+                    format!("商店版本 {}  ·  已忽略更新", u.latest)
                 }
             } else {
                 format!("当前 {}   →   新版 {}", u.current, u.latest)
@@ -1553,11 +1531,7 @@ impl AppState {
         for id in &ids {
             self.start_task(*id);
         }
-        self.status = format!(
-            "已加入下载队列：{} 个更新包  ·  最多 {} 个并行",
-            n,
-            crate::downloads::max_concurrent()
-        );
+        self.status = format!("已加入下载队列：{} 个更新包", n);
         self.invalidate();
     }
 
@@ -1572,11 +1546,7 @@ impl AppState {
         self.ignored_items.retain(|x| x.soft_id != u.soft_id);
         self.ignored_items.push(u.clone());
         self.save_update_cache();
-        self.status = format!(
-            "已忽略 {} 的更新提示  ·  可在「已忽略 {}」中恢复",
-            u.name,
-            self.ignored.len()
-        );
+        self.status = format!("已忽略 {} 的更新提示", u.name);
         self.invalidate();
     }
 }

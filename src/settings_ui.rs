@@ -491,7 +491,7 @@ fn set_enabled(st: &mut AppState, name: &str, on: bool) {
 
 fn persist(st: &mut AppState) {
     match source::save_settings(&st.settings) {
-        Ok(()) => st.status = "设置已保存到本机".into(),
+        Ok(()) => st.status = "设置已保存".into(),
         Err(e) => st.status = e,
     }
 }
@@ -549,15 +549,7 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             };
             let on = !enabled(st, name);
             set_enabled(st, name, on);
-            st.status = format!(
-                "{} 已{}",
-                label,
-                if on {
-                    "启用，正在重新聚合…"
-                } else {
-                    "停用"
-                }
-            );
+            st.status = format!("{} 已{}", label, if on { "启用" } else { "停用" });
             persist(st);
             if on {
                 reload_catalog(st);
@@ -625,11 +617,9 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             let installed =
                 std::env::current_exe().is_ok_and(|exe| crate::background::is_installed(&exe));
             st.status = match (on, installed) {
-                (true, true) => {
-                    format!("后台检查已开启  ·  每 {hours} 小时静默检查一次，联网后也会补查")
-                }
-                (true, false) => "便携版不注册计划任务  ·  红点只在打开时更新".to_string(),
-                (false, _) => "后台检查已关闭  ·  红点只在打开时更新".to_string(),
+                (true, true) => format!("后台检查已开启  ·  每 {hours} 小时"),
+                (true, false) => "便携版不支持后台检查".to_string(),
+                (false, _) => "后台检查已关闭".to_string(),
             };
             let settings = st.settings.clone();
             std::thread::spawn(move || crate::background::sync(&settings));
@@ -643,9 +633,9 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             st.settings.quiet_hours = on;
             persist(st);
             st.status = if on {
-                "夜间免打扰已开启  ·  23:00–07:00 不检查、不弹通知"
+                "夜间免打扰已开启"
             } else {
-                "夜间免打扰已关闭  ·  深夜也会静默检查"
+                "夜间免打扰已关闭"
             }
             .to_string();
             st.invalidate();
@@ -659,9 +649,9 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
                 Ok(()) => {
                     st.autostart = on;
                     st.status = if on {
-                        "已设置开机启动  ·  登录 Windows 后最小化运行"
+                        "开机自动启动已开启"
                     } else {
-                        "已关闭开机启动"
+                        "开机自动启动已关闭"
                     }
                     .to_string();
                     st.invalidate();
@@ -676,9 +666,9 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             st.apply_theme();
             persist(st);
             st.status = match st.settings.theme {
-                Theme::System => "主题已跟随 Windows".into(),
-                Theme::Light => "主题已设为浅色".into(),
-                Theme::Dark => "主题已设为深色".into(),
+                Theme::System => "主题：跟随系统".into(),
+                Theme::Light => "主题：浅色".into(),
+                Theme::Dark => "主题：深色".into(),
             };
             st.invalidate();
         }
@@ -693,17 +683,17 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             st.apply_theme();
             persist(st);
             st.status = match mode {
-                AccentMode::System => "强调色已跟随 Windows 主题色".into(),
-                AccentMode::Brand => "强调色已固定为品牌蓝".into(),
+                AccentMode::System => "强调色：跟随系统".into(),
+                AccentMode::Brand => "强调色：品牌蓝".into(),
             };
             st.invalidate();
         }
         HIT_SET_CLEAR_CACHE => {
             if crate::db::clear_cache_tables().is_some() {
                 st.refresh_diagnostics();
-                st.status = "缓存索引已清理  ·  下次刷新或重启会重新生成".into();
+                st.status = "缓存已清理".into();
             } else {
-                st.status = "缓存清理失败：本地数据库不可用".into();
+                st.status = "缓存清理失败：数据库不可用".into();
             }
             st.invalidate();
         }
@@ -712,7 +702,7 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
                 st.refresh_diagnostics();
                 reload_catalog(st);
             } else {
-                st.status = "重建索引失败：本地数据库不可用".into();
+                st.status = "重建索引失败：数据库不可用".into();
             }
             st.invalidate();
         }
@@ -722,7 +712,7 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
                 crate::app::start_load(st.hwnd_usize());
                 st.invalidate();
             } else {
-                st.status = "重新导入失败：数据库不可用或没有旧 JSON 备份".into();
+                st.status = "重新导入失败：数据库不可用或无旧 JSON 备份".into();
                 st.invalidate();
             }
         }
@@ -799,8 +789,8 @@ impl AppState {
         self.checking_update = false;
         match result {
             Ok(Some(rel)) => {
-                self.self_update_note = format!("发现新版本 {}，可立即下载", rel.version);
-                self.status = format!("AllStore 有新版本 {}，可在「设置」中查看", rel.version);
+                self.self_update_note = format!("发现新版本 {}", rel.version);
+                self.status = format!("AllStore 有新版本 {}", rel.version);
                 self.self_update = Some(rel);
             }
             Ok(None) => {
@@ -809,10 +799,8 @@ impl AppState {
                     format!("已是最新版本（v{}）", crate::selfupdate::current());
             }
             Err(e) => {
-                // Offline is the normal case on a locked-down network; keep the
-                // message factual instead of alarming.
                 self.self_update = None;
-                self.self_update_note = format!("暂时无法检查更新：{}", e);
+                self.self_update_note = format!("检查更新失败：{}", e);
             }
         }
         self.invalidate();
@@ -827,17 +815,10 @@ impl AppState {
 
         self.gfx.text(
             "设置",
-            gfx::rect(x0, TOP_H + 10.0, w - 240.0, TOP_H + 40.0),
+            gfx::rect(x0, TOP_H + 22.0, w - 240.0, TOP_H + 52.0),
             19,
             true,
             p.text,
-        );
-        self.gfx.text(
-            "全部为本机设置，立即保存，不联网同步",
-            gfx::rect(x0, TOP_H + 42.0, w - 240.0, TOP_H + 66.0),
-            11,
-            false,
-            p.sub,
         );
 
         // --- source toggles ---------------------------------------------------
@@ -932,7 +913,7 @@ impl AppState {
         );
         if self.settings.custom.is_empty() {
             self.gfx.text(
-                "填写一个应用目录的网址，添加后会出现在软件来源列表里",
+                "暂无自定义来源",
                 gfx::rect(
                     l.custom_card.left + INSET,
                     l.custom_card.bottom - 30.0,
@@ -1179,8 +1160,7 @@ impl AppState {
             self.gfx
                 .center_text(label, *r, 11, on, if on { p.on_accent } else { p.text });
         }
-        // A live swatch makes the difference between the two choices obvious
-        // without opening Windows Settings.
+        // A live swatch of the resolved accent colour.
         let swatch = l.accent_chips.last().unwrap().right + 16.0;
         self.gfx.round(
             gfx::rect(
@@ -1191,23 +1171,6 @@ impl AppState {
             ),
             9.0,
             p.accent,
-        );
-        let accent_hint = if self.settings.accent == AccentMode::System {
-            "随 Windows 个性化设置与壁纸自动变化"
-        } else {
-            "始终使用 AllStore 品牌蓝"
-        };
-        self.gfx.text(
-            accent_hint,
-            gfx::rect(
-                swatch + 30.0,
-                accent_row.top,
-                l.x1 - INSET,
-                accent_row.bottom,
-            ),
-            11,
-            false,
-            p.sub,
         );
 
         let motion_row = gfx::rect(x0, accent_row.bottom, l.x1, accent_row.bottom + ROW);
@@ -1250,7 +1213,7 @@ impl AppState {
         }
         if self.system_reduced {
             self.gfx.text(
-                "Windows 已启用「减少动态效果」，当前自动使用最少动效",
+                "跟随系统「减少动态效果」",
                 gfx::rect(
                     l.motion_chips.last().unwrap().right + 16.0,
                     motion_row.top,
@@ -1311,7 +1274,7 @@ impl AppState {
             std::env::current_exe().is_ok_and(|exe| crate::background::is_installed(&exe));
         let hours = self.settings.background_hours();
         let last = if self.update_checked_at == 0 {
-            "尚未检查过".to_string()
+            "尚未检查".to_string()
         } else {
             format!(
                 "上次检查 {}",
@@ -1319,11 +1282,11 @@ impl AppState {
             )
         };
         let hint = if !installed {
-            "便携版不注册计划任务，红点只在打开时更新".to_string()
+            "仅安装版".to_string()
         } else if self.settings.background_check {
-            format!("每 {hours} 小时静默检查 · 联网后立即补查 · {last}")
+            format!("每 {hours} 小时  ·  {last}")
         } else {
-            "只在打开软件时检查".to_string()
+            last
         };
         if let Some(last) = l.background_chips.last() {
             self.gfx.text(
@@ -1384,9 +1347,9 @@ impl AppState {
         if let Some(last) = l.quiet_chips.last() {
             self.gfx.text(
                 if self.settings.quiet_hours {
-                    "23:00–07:00 不检查，也不弹通知"
+                    "23:00–07:00 暂停检查"
                 } else {
-                    "深夜也会静默检查，红点可能在你睡觉时长出来"
+                    "全天检查"
                 },
                 gfx::rect(
                     last.right + 16.0,
@@ -1445,9 +1408,9 @@ impl AppState {
         if let Some(last) = l.startup_chips.last() {
             self.gfx.text(
                 if self.autostart {
-                    "登录 Windows 后最小化运行，不抢焦点"
+                    "登录后最小化启动"
                 } else {
-                    "需要时再打开，不写开机启动项"
+                    "不随系统启动"
                 },
                 gfx::rect(
                     last.right + 16.0,
@@ -1539,9 +1502,7 @@ impl AppState {
             Some(rel) if !rel.summary.is_empty() => {
                 format!("{}  ·  {}", self.self_update_note, rel.summary)
             }
-            _ if self.self_update_note.is_empty() => {
-                "启动时自动检查一次，仅读取发布信息".to_string()
-            }
+            _ if self.self_update_note.is_empty() => "尚未检查".to_string(),
             _ => self.self_update_note.clone(),
         };
         self.gfx.text(

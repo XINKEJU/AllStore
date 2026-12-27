@@ -1,8 +1,10 @@
 # AllStore 架构改进路线图
 
-> 基线版本：**1.0.12**（阶段一～四全部完成；起点为 1.0.10，2026-12-27）  
+> 基线版本：**1.1.1**（阶段一～四于 1.0.12 全部完成，D01–D14 已落地；1.0.15–1.0.16 清完两项架构债，1.1.0 完成 240Hz 滚动性能优化与 GitHub 直链下载修复，1.1.1 完成界面文案整理与文档补全）  
 > 定位：纯 Rust / 单 exe / 免运行时的 Windows 软件聚合客户端  
 > 用途：本文是 AllStore 后续开发的**唯一改进清单与执行依据**；每个方向都有明确的设计、涉及模块、验收标准和所属阶段，开发按阶段顺序推进，每阶段可独立验证、独立回退。
+
+> 现行模块结构以 README「软件架构」与 CONTRIBUTING 目录表为准：`app.rs` 已拆分为 `src/app/*`，来源实现已迁入 `src/sources/*`，持久化已迁至 `cache.db` / `state.db` 双库；第 1 节保留 1.0.12 基线记录用于对照。
 
 ---
 
@@ -348,7 +350,7 @@ COMMIT;
 
 | 风险 | 影响 | 对策 |
 |---|---|---|
-| `rusqlite bundled` 增大 exe（实测 1.19 → 2.30 MB） | 安装包变大 | `opt-level="z"` + `lto` + `strip` 已开启；仍在轻量范围 |
+| `rusqlite bundled` 增大 exe（实测 1.19 → 2.30 MB） | 安装包变大 | `opt-level=3` + `lto` + `strip` 已开启（1.1.0 起为帧时间由 `z` 改为 `3`，release exe 约 3.7 MB）；仍在轻量范围 |
 | bundled 需要 MSVC C 编译器 | CI 与本机构建依赖 VS Build Tools | 本机 VS 18 Community 已具备；CI `windows-latest` 自带；实测 `cc` 可调用 `vswhere` 定位 `cl.exe` |
 | WAL 伴生 `-wal/-shm` 被备份/杀软干扰 | 数据库损坏 | 启动 `quick_check`；`cache.db` 自动重建；`state.db` 滚动备份 |
 | 迁移期新旧格式并存导致行为分叉 | 难排查 | 单一真源开关：导入成功读 DB，失败读旧 JSON；日志明确记录每次命中来源 |

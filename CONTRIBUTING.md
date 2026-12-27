@@ -18,9 +18,12 @@ cargo build --release
 
 ```powershell
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --locked -- -D warnings
+$env:RUSTDOCFLAGS = "-D warnings"; cargo doc --no-deps --locked
 cargo test
 ```
+
+以上命令在 CI（`.github/workflows/build.yml`）中逐步执行，任一步产生警告即失败。
 
 联网冒烟测试默认忽略（会访问真实接口、写入约 1 MB 临时文件）：
 
@@ -43,15 +46,24 @@ powershell -File tools\build_msi.ps1
 
 | 路径 | 内容 |
 |---|---|
-| `src/main.rs` | 窗口创建、单实例、消息循环 |
-| `src/app.rs` | 页面状态、渲染、命中测试、键鼠交互 |
-| `src/gfx.rs` | Direct2D / DirectWrite 封装、主题与调色板 |
-| `src/source.rs` | 多来源目录拉取、合并去重、死链探测 |
-| `src/downloads.rs` | 下载队列、断点续传、安装包校验 |
-| `src/updates_ui.rs` / `src/library.rs` | 更新中心与我的软件 |
+| `src/main.rs` | 窗口创建、单实例、DPI、消息循环；`--check-updates` 入口 |
+| `src/app/` | `mod` 全局状态与共享类型；`input` 输入编辑与命中；`render` 布局绘制与卡片两阶段渲染；`catalog` 目录/来源/图标；`nav` 导航/滚动/主题/页面动作；`window` 窗口消息与后台载荷；`tests` |
+| `src/gfx.rs` | Direct2D / DirectWrite 封装、主题与调色板、布局缓存、卡片离屏图集 |
+| `src/settings_ui.rs` / `src/updates_ui.rs` / `src/library.rs` / `src/downloads.rs` | 设置页、更新中心、本机软件库、下载管理与下载任务状态机 |
+| `src/source.rs` / `src/sources/` | 来源 trait 与注册表、多源合并去重、搜索、死链修复；联想/腾讯/GitHub/货架/自定义来源实现 |
+| `src/net.rs` | WinHTTP 会话池、分档超时、代理、流式下载与断点续传 |
+| `src/db.rs` / `src/persist.rs` / `src/catcache.rs` | SQLite 双库（WAL、单写者锁、FTS5、迁移与自愈）、旧 JSON 导入、缓存新鲜度 |
+| `src/queue.rs` / `src/scheduler.rs` | 安装启动单写者队列、后台任务优先级调度 |
+| `src/updates_ui.rs` / `src/failure.rs` / `src/trust.rs` | 下载校验与错误分类、SHA-256/签名/直链三级信任标注 |
+| `src/installed.rs` / `src/update.rs` / `src/selfupdate.rs` | 已装扫描、版本比对与忽略列表、自更新检查 |
+| `src/background.rs` / `src/headless.rs` / `src/autostart.rs` | 后台检查计划任务、无界面入口、开机启动项 |
+| `src/hash.rs` / `src/signature.rs` | SHA-256、WinVerifyTrust 签名与发布者核验 |
+| `src/scoop.rs` / `src/choco.rs` / `src/appx.rs` / `src/msstore.rs` / `src/zip.rs` / `src/inflate.rs` | 各包管理器与 MSIX 适配、归档解析 |
 | 安装包配置 | `installer/allstore.wxs`、`tools/build_msi.ps1` |
 | `assets/` | 图标、内置 GitHub 清单 |
 | `tools/` | 打包、清单转换与验证脚本 |
+
+架构分层、数据流与竞品对比见 [README.md](README.md)；改进项历史见 [IMPROVEMENT_ROADMAP.md](IMPROVEMENT_ROADMAP.md)。
 
 ## 提交约定
 

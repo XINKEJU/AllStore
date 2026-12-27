@@ -113,7 +113,7 @@ pub fn vscode_row() -> Option<App> {
         name: "Microsoft Visual Studio Code User".into(),
         version: Some(latest),
         logo: Some("https://avatars.githubusercontent.com/microsoft?size=256".into()),
-        desc: Some("微软官方开源代码编辑器（用户版安装包，官方更新通道）".into()),
+        desc: Some("微软开源代码编辑器".into()),
         category: Some("编程软件".into()),
         dl_a: Some(VSCODE_USER_SETUP.into()),
         source: Some(GITHUB.into()),

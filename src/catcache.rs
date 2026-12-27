@@ -13,6 +13,12 @@ use serde::{Deserialize, Serialize};
 use crate::model::{App, ClassGroup};
 use crate::update::now;
 
+/// A merged catalog this young is trusted on its own: a launch inside this
+/// window skips the full network re-fetch, so a flaky link or a slow proxy
+/// cannot make the storefront wait. The background shelves and the periodic
+/// update check still refresh on their own clocks.
+pub const CATALOG_FRESH: u64 = 30 * 60;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CatalogCache {
     /// Unix seconds when the catalog was fetched; shown as "x 分钟前".
@@ -56,6 +62,13 @@ pub fn save(classes: &[ClassGroup], apps: &[App]) {
             let _ = std::fs::rename(&tmp, &p);
         }
     }
+}
+
+/// True when a cached catalog is young enough to stand in for a network
+/// re-fetch. A future timestamp is treated as untrusted (clock skew), and an
+/// empty catalog is never fresh.
+pub fn is_fresh(c: &CatalogCache, at: u64) -> bool {
+    c.saved_at > 0 && at > c.saved_at && at - c.saved_at < CATALOG_FRESH
 }
 
 /// Human age of the snapshot for the status line ("3 分钟前").
@@ -118,5 +131,26 @@ mod tests {
         assert_eq!(age_text(now - 180), "3 分钟前");
         assert_eq!(age_text(now - 7200), "2 小时前");
         assert_eq!(age_text(now - 172_800), "2 天前");
+    }
+
+    #[test]
+    fn fresh_catalog_reuses_the_snapshot_but_rejects_skew() {
+        let t = 1_800_000_000;
+        let c = CatalogCache {
+            saved_at: t - 29 * 60,
+            apps: vec![App {
+                id: "G1".into(),
+                name: "7-Zip".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(is_fresh(&c, t), "29 分钟内的目录可直接复用");
+        assert!(!is_fresh(&c, t + 2 * 60), "满 30 分钟应重新拉取");
+        assert!(
+            !is_fresh(&c, c.saved_at - 60),
+            "时钟回拨导致的未来时间戳不可信"
+        );
+        assert!(!is_fresh(&CatalogCache::default(), t), "空缓存不可用");
     }
 }

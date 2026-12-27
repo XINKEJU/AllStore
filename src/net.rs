@@ -527,6 +527,18 @@ unsafe fn apply_proxy(session: *mut c_void, route: &SessionProxy, handles: &mut 
     }
 }
 
+/// WinHTTP timeouts (resolve, connect, send, receive) in milliseconds.
+/// Control-plane calls — token, catalog, link probes — must fail fast on a
+/// stalled route so one dead host cannot hold the whole first paint. Only a
+/// streaming installer download keeps the generous receive window.
+fn timeouts_for(streaming: bool) -> [i32; 4] {
+    if streaming {
+        [10_000, 15_000, 15_000, 60_000]
+    } else {
+        [5_000, 8_000, 8_000, 20_000]
+    }
+}
+
 /// One attempt over an explicit route. `wrote` is flipped as soon as body
 /// bytes reach the sink, which makes a retry unsafe (it would duplicate data).
 /// The argument list mirrors [`one`] plus the route and that flag; splitting it
@@ -584,7 +596,8 @@ fn one_attempt(
             WINHTTP_OPTION_REDIRECT_POLICY,
             Some(&policy.to_ne_bytes()),
         );
-        let _ = WinHttpSetTimeouts(request, 10000, 15000, 15000, 60000);
+        let t = timeouts_for(sink.is_some());
+        let _ = WinHttpSetTimeouts(request, t[0], t[1], t[2], t[3]);
 
         let mut hdr = String::new();
         for (k, v) in headers.iter().chain(carry.iter()) {
@@ -1387,6 +1400,20 @@ mod tests {
             matches!(status, Some(200..=299)),
             "probe returned {status:?}"
         );
+    }
+
+    #[test]
+    fn control_plane_timeouts_are_shorter_than_download_timeouts() {
+        let api = timeouts_for(false);
+        let dl = timeouts_for(true);
+        assert_eq!(api.len(), 4);
+        assert!(api[1] <= 8_000, "connect must fail fast on a stalled route");
+        assert!(api[3] <= 20_000, "receive must not hang first paint");
+        assert!(
+            dl[3] > api[3],
+            "installer downloads need a long receive window"
+        );
+        assert!(dl.iter().zip(api).all(|(d, a)| *d >= a));
     }
 
     #[test]

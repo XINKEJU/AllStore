@@ -58,6 +58,8 @@ pub const WM_APP_LOCAL_SCAN: u32 = 0x8000 + 15;
 pub const WM_APP_LIB_ICON: u32 = 0x8000 + 17;
 /// A freshly fetched Microsoft Store shelf, to append to the open catalog.
 pub const WM_APP_SHELF: u32 = 0x8000 + 18;
+/// Download links repaired off the critical path after the catalog painted.
+pub const WM_APP_REPAIR: u32 = 0x8000 + 19;
 /// One animation frame, posted by the compositor pacer thread.
 pub const WM_APP_FRAME: u32 = 0x8000 + 16;
 /// Single 500 ms clock for caret blink and speed-graph sampling.
@@ -487,6 +489,8 @@ pub enum Payload {
     /// A source's complete, re-verified shelf: rows it did not return are
     /// removed from the pages already on screen.
     ShelfPrune(String, Vec<App>),
+    /// The catalog after link probing finished on a worker thread.
+    Repair(Vec<App>, u64),
     Detail(Result<Detail, String>, u64),
     /// Download links that answered 404/410 and must leave the catalog.
     /// A failed download with a replacement link found on another source.
@@ -1379,6 +1383,7 @@ impl AppState {
                 .retain(|a| !state.settings.disabled.iter().any(|d| d == a.origin()));
             let age = catcache::age_text(c.saved_at);
             let n = c.apps.len();
+            let fresh = catcache::is_fresh(&c, crate::update::now());
             state.update_catalog = c.apps.clone();
             state.home = c.apps.clone();
             state.load_nav();
@@ -1387,7 +1392,11 @@ impl AppState {
             // layout the user left, so restore their row before first paint.
             let max = state.max_scroll();
             state.set_scroll(state.saved_scroll[0].clamp(0, max));
-            state.status = format!("本地缓存（{}）· 共 {} 款应用 · 正在后台刷新…", age, n);
+            state.status = if fresh {
+                format!("本地缓存（{}）· 共 {} 款应用", age, n)
+            } else {
+                format!("本地缓存（{}）· 共 {} 款应用 · 正在后台刷新…", age, n)
+            };
             CACHE_WARM.store(true, Ordering::Relaxed);
         }
         // Resolve the saved selection now that the sidebar exists. The index
@@ -5810,6 +5819,7 @@ impl AppState {
             | WM_APP_ICON
             | WM_APP_LIB_ICON
             | WM_APP_SHELF
+            | WM_APP_REPAIR
             | WM_APP_DETAIL
             | WM_APP_STATUS
             | WM_APP_DL_PROGRESS
@@ -5892,6 +5902,34 @@ impl AppState {
                 self.entry_anim.snap(0.0);
                 self.entry_anim.set(1.0);
                 self.start_anim();
+            }
+            (WM_APP_REPAIR, Payload::Repair(apps, epoch)) => {
+                if epoch != DATA_EPOCH.load(Ordering::SeqCst) {
+                    net::log(&format!("REPAIR stale epoch={} dropped", epoch));
+                    return;
+                }
+                let apps = self.preserve_async_shelves(apps);
+                let n = apps.len();
+                self.update_catalog = apps.clone();
+                let snap = self.inventory.apps().to_vec();
+                if !snap.is_empty() {
+                    self.set_local_snapshot(snap);
+                }
+                self.home = apps.clone();
+                let on_home =
+                    self.active_nav == 0 && self.mode == Mode::Browse && self.search.is_empty();
+                if on_home {
+                    let scroll = self.scroll;
+                    let max = self.max_scroll();
+                    self.set_apps(apps, "推荐应用");
+                    self.set_scroll(scroll.min(max));
+                } else if self.search_preview {
+                    self.preview_search();
+                } else {
+                    self.recompute_sources();
+                }
+                self.status = format!("下载地址已校验 · 共 {} 款应用", n);
+                self.invalidate();
             }
             (WM_APP_DATA, Payload::Data(Err(e), epoch)) => {
                 if epoch != DATA_EPOCH.load(Ordering::SeqCst) {
@@ -6301,40 +6339,99 @@ pub fn start_load(hwnd_usize: usize) {
     let warm = CACHE_WARM.load(Ordering::Relaxed);
     let epoch = DATA_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        let result = (|| -> Result<(String, Vec<ClassGroup>, Vec<App>), String> {
-            let token = net::register()?;
-            let classes = net::classes(&token)?;
-            // One merged list from every enabled source; the sidebar still
-            // navigates Lenovo categories, the landing page shows everything.
-            let mut progress = |d: usize, t: usize| {
-                let verb = if warm {
-                    "后台刷新"
+        // A young disk snapshot stands in for the full re-fetch: one light
+        // token call puts category/search/detail requests to work immediately
+        // without waiting on 1940 rows and a batch of link probes. Past the
+        // freshness window the fetch still paints from the cached rows that
+        // AppState::new already restored, with link probes off the critical path.
+        let mut cached = catcache::load();
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|c| catcache::is_fresh(c, crate::update::now()));
+        let token = match net::register() {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(c) = cached.take() {
+                    net::log(&format!("CATALOG register failed, keeping cache: {}", e));
+                    post(
+                        hwnd_usize,
+                        WM_APP_DATA,
+                        Payload::Data(Ok((String::new(), c.classes, c.apps)), epoch),
+                    );
                 } else {
-                    "正在加载应用目录"
-                };
-                post(
-                    hwnd_usize,
-                    WM_APP_STATUS,
-                    Payload::Status(format!("{}软件源 {}/{}…", verb, d, t)),
-                );
-            };
-            let mut note = |text: &str| {
-                post(hwnd_usize, WM_APP_STATUS, Payload::Status(text.to_string()));
-            };
-            let merged = crate::source::catalog(&token, &mut progress, &mut note);
-            if merged.apps.is_empty() {
-                return Err(if merged.warnings.is_empty() {
-                    "无法获取应用目录".to_string()
-                } else {
-                    merged.warnings.join("；")
-                });
+                    post(hwnd_usize, WM_APP_DATA, Payload::Data(Err(e), epoch));
+                }
+                String::new()
             }
-            // Persist before posting: the next cold start paints this snapshot
-            // instead of a spinner. Worker-thread I/O keeps the UI thread free.
-            catcache::save(&classes, &merged.apps);
-            Ok((token, classes, merged.apps))
-        })();
-        post(hwnd_usize, WM_APP_DATA, Payload::Data(result, epoch));
+        };
+        if !token.is_empty() {
+            if fresh {
+                if let Some(c) = cached {
+                    net::log(&format!(
+                        "CATALOG fresh reuse apps={} saved_at={}",
+                        c.apps.len(),
+                        c.saved_at
+                    ));
+                    post(
+                        hwnd_usize,
+                        WM_APP_DATA,
+                        Payload::Data(Ok((token, c.classes, c.apps)), epoch),
+                    );
+                }
+            } else {
+                let result = (|| -> Result<(String, Vec<ClassGroup>, Vec<App>), String> {
+                    let classes = net::classes(&token)?;
+                    // One merged list from every enabled source; the sidebar
+                    // still navigates Lenovo categories, the landing page shows
+                    // everything. Link probing is deliberately left out so the
+                    // catalog can paint before any HEAD probe finishes.
+                    let mut progress = |d: usize, t: usize| {
+                        let verb = if warm {
+                            "后台刷新"
+                        } else {
+                            "正在加载应用目录"
+                        };
+                        post(
+                            hwnd_usize,
+                            WM_APP_STATUS,
+                            Payload::Status(format!("{}软件源 {}/{}…", verb, d, t)),
+                        );
+                    };
+                    let mut note = |text: &str| {
+                        post(hwnd_usize, WM_APP_STATUS, Payload::Status(text.to_string()));
+                    };
+                    let merged =
+                        crate::source::catalog_unrepaired(&token, &mut progress, &mut note);
+                    if merged.apps.is_empty() {
+                        return Err(if merged.warnings.is_empty() {
+                            "无法获取应用目录".to_string()
+                        } else {
+                            merged.warnings.join("；")
+                        });
+                    }
+                    // Persist before posting: the next cold start paints this
+                    // snapshot instead of a spinner. Worker-thread I/O keeps
+                    // the UI thread free.
+                    catcache::save(&classes, &merged.apps);
+                    let mut repair_apps = merged.apps.clone();
+                    let repair_classes = classes.clone();
+                    let repair_token = token.clone();
+                    let h = hwnd_usize;
+                    std::thread::spawn(move || {
+                        let mut quiet = |_: &str| {};
+                        let _ = crate::source::repair_links(
+                            &repair_token,
+                            &mut repair_apps,
+                            &mut quiet,
+                        );
+                        catcache::save(&repair_classes, &repair_apps);
+                        post(h, WM_APP_REPAIR, Payload::Repair(repair_apps, epoch));
+                    });
+                    Ok((token, classes, merged.apps))
+                })();
+                post(hwnd_usize, WM_APP_DATA, Payload::Data(result, epoch));
+            }
+        }
         // The Store shelf runs on its own clock: ~45 requests that each take
         // seconds, so it never sits in front of the catalog that just painted.
         // It writes its own cache and hands the rows over when they arrive.

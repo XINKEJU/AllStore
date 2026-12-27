@@ -705,6 +705,26 @@ pub fn catalog(
     progress: &mut (dyn FnMut(usize, usize) + Send),
     note: &mut dyn FnMut(&str),
 ) -> Catalog {
+    catalog_inner(token, progress, note, true)
+}
+
+/// Same catalog without the link-probing phase. Used by the storefront so the
+/// list can paint before any HEAD probe or replacement lookup finishes; the
+/// caller runs [`repair_links`] on a worker afterwards and swaps the rows in.
+pub fn catalog_unrepaired(
+    token: &str,
+    progress: &mut (dyn FnMut(usize, usize) + Send),
+    note: &mut dyn FnMut(&str),
+) -> Catalog {
+    catalog_inner(token, progress, note, false)
+}
+
+fn catalog_inner(
+    token: &str,
+    progress: &mut (dyn FnMut(usize, usize) + Send),
+    note: &mut dyn FnMut(&str),
+    repair_first: bool,
+) -> Catalog {
     let settings = load_settings();
     let on = |name: &str| !settings.disabled.iter().any(|d| d == name);
     let mut jobs: Vec<String> = Vec::new();
@@ -831,7 +851,11 @@ pub fn catalog(
     // Probe before name deduplication: if the preferred source is dead, a
     // same-named row from another source must still be available to survive.
     let mut merged = out;
-    let repair = repair_links(token, &mut merged, note);
+    let repair = if repair_first {
+        repair_links(token, &mut merged, note)
+    } else {
+        RepairStats::default()
+    };
     // A failed feed must not silently disappear from the comparison: the
     // first-party Chrome row is what holds back a community mirror claiming
     // the next major. Restore that feed's rows from the last good snapshot

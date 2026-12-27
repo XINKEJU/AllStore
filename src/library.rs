@@ -483,7 +483,8 @@ fn series_key(i: &Installed) -> String {
     // share a prefix but must stay as separate cards (x86/x64 VC++ runtimes,
     // Java 8 + 21, .NET 6 + 8, VS 2019 + 2022). Their "versions" are features
     // users install together, not a superseded copy to be hidden.
-    const SIDE_BY_SIDE: [&str; 6] = [
+    const SIDE_BY_SIDE: [&str; 7] = [
+        "microsoft visual c++",
         "microsoft visual c",
         "microsoft visual studio",
         "java",

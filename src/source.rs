@@ -1110,10 +1110,24 @@ pub fn dedup(list: Vec<App>) -> Vec<App> {
 }
 
 pub(crate) fn normalise(name: &str) -> String {
-    name.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+    // Brand punctuation distinguishes real products ("Notepad++" vs
+    // "Notepad--" vs "Notepad3"); dropping it made the dedup pass treat them
+    // as one app and hide the later one from every list and search.
+    let mut out = String::new();
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else if c == '+' || c == '#' {
+            out.push(c);
+        } else if c == '-' && chars.peek() == Some(&'-') {
+            while matches!(chars.peek(), Some('-')) {
+                chars.next();
+            }
+            out.push_str("--");
+        }
+    }
+    out
 }
 
 /// Case-insensitive substring match used for the local part of a search, so
@@ -1423,6 +1437,31 @@ mod tests {
         assert_eq!(out.len(), 2, "normalised names must collapse duplicates");
         assert_eq!(out[0].dl_a.as_deref(), Some("https://a/1.exe"));
         assert_eq!(out[1].name, "WeChat");
+    }
+
+    #[test]
+    fn dedup_keeps_plus_plus_apart_from_minus_minus() {
+        // The Lenovo shelf lists Notepad-- before the GitHub shelf's
+        // Notepad++; collapsing them on the shared word "notepad" hid the
+        // real Notepad++ from the whole catalogue.
+        let list = vec![
+            app(
+                "Notepad--",
+                "https://pc-store.lenovomm.cn/dlservice/download?softid=L116867",
+            ),
+            app("Notepad++", "gh:notepad-plus-plus/notepad-plus-plus"),
+            app("Notepad3", "gh:rizonesoft/Notepad3"),
+        ];
+        let out = dedup(list);
+        let names: Vec<&str> = out.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names.len(),
+            3,
+            "three distinct editors must survive: {names:?}"
+        );
+        assert!(names.contains(&"Notepad--"));
+        assert!(names.contains(&"Notepad++"));
+        assert!(names.contains(&"Notepad3"));
     }
 
     #[test]

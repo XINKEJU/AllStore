@@ -281,15 +281,16 @@ pub fn match_updates(catalog: &[App], local: &[Installed]) -> Vec<UpdateItem> {
         .map(|a| installed::normalize(&a.name))
         .collect();
 
-    // Best catalog row for each local app: the highest version among the rows
-    // whose name matches.
+    // Best catalog row for each local app: the highest match rank first (an
+    // exact normalised name beats a loose suffix/prefix match, so Notepad++
+    // is never compared with Notepad-- or Notepad3), then the highest version.
     let mut best_for_local: Vec<Option<usize>> = vec![None; local.len()];
     for (li, l) in local.iter().enumerate() {
         if l.version.trim().is_empty() {
             continue;
         }
-        let mut best: Option<usize> = None;
-        let mut best_store: Option<usize> = None;
+        let mut best: Option<(usize, u8)> = None;
+        let mut best_store: Option<(usize, u8)> = None;
         for (ci, a) in catalog.iter().enumerate() {
             let Some(v) = a.version.as_deref() else {
                 continue;
@@ -299,25 +300,39 @@ pub fn match_updates(catalog: &[App], local: &[Installed]) -> Vec<UpdateItem> {
             {
                 continue;
             }
-            let better = match best.and_then(|b| catalog[b].version.as_deref()) {
-                Some(old) => installed::is_newer(v, old),
-                None => true,
+            let rank = if catalog_norm[ci] == local_norm[li] {
+                2u8
+            } else {
+                1u8
             };
-            if better {
-                best = Some(ci);
-            }
-            if !community_source(a)
-                && match best_store.and_then(|b| catalog[b].version.as_deref()) {
+            let better = match best {
+                None => true,
+                Some((_, br)) if br != rank => rank > br,
+                Some((b, _)) => match catalog[b].version.as_deref() {
                     Some(old) => installed::is_newer(v, old),
                     None => true,
+                },
+            };
+            if better {
+                best = Some((ci, rank));
+            }
+            if !community_source(a) {
+                let store_better = match best_store {
+                    None => true,
+                    Some((_, br)) if br != rank => rank > br,
+                    Some((b, _)) => match catalog[b].version.as_deref() {
+                        Some(old) => installed::is_newer(v, old),
+                        None => true,
+                    },
+                };
+                if store_better {
+                    best_store = Some((ci, rank));
                 }
-            {
-                best_store = Some(ci);
             }
         }
         best_for_local[li] = hold_back_major_jump(
-            best,
-            best_store,
+            best.map(|(b, _)| b),
+            best_store.map(|(b, _)| b),
             &l.version,
             &local_norm[li],
             catalog,
@@ -685,6 +700,39 @@ mod tests {
                 Some(latest)
             );
         }
+    }
+
+    #[test]
+    fn plus_plus_and_minus_minus_are_different_products() {
+        // Three notepad products coexist in the catalogue; the installed
+        // Notepad++ 8.9.9.1 and Notepad-- 3.9.3 must each be compared only
+        // with their own row, never reported as an endless Notepad++ update.
+        let catalog = vec![
+            app("Notepad3", "RELEASE_7.26.602.1", "gh3"),
+            app("Notepad--", "3.9.3", "L116867"),
+            app("Notepad++", "8.9.9.1", "ghpp"),
+        ];
+        let local = vec![
+            installed("Notepad++ (64-bit x64)", "8.9.9.1"),
+            installed("Notepad-- 版本 3.9.3", "3.9.3"),
+        ];
+        assert!(match_updates(&catalog, &local).is_empty());
+
+        // Only Notepad-- is installed: its older build updates Notepad--, not
+        // the Notepad++ row.
+        let local = vec![installed("Notepad-- 版本 3.9.1", "3.9.1")];
+        let out = match_updates(&catalog, &local);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].soft_id, "L116867");
+        assert_eq!(out[0].name, "Notepad--");
+        assert_eq!(out[0].latest, "3.9.3");
+
+        // An old Notepad++ points at its own row.
+        let local = vec![installed("Notepad++ (x64)", "8.9.9.0")];
+        let out = match_updates(&catalog, &local);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].soft_id, "ghpp");
+        assert_eq!(out[0].latest, "8.9.9.1");
     }
 
     #[test]

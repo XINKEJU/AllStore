@@ -275,7 +275,8 @@ fn preferred(candidate: &Installed, current: &Installed) -> bool {
 pub fn normalize(s: &str) -> String {
     let mut out = String::new();
     let mut gap = false;
-    for c in s.chars() {
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
         if c.is_alphanumeric() {
             if gap && !out.is_empty() {
                 out.push(' ');
@@ -284,6 +285,20 @@ pub fn normalize(s: &str) -> String {
             for l in c.to_lowercase() {
                 out.push(l);
             }
+        } else if c == '+' || c == '#' {
+            // Brand punctuation is part of the name: "Notepad++" and "C#" are
+            // not "Notepad" and "C", and they must stay distinct from each
+            // other's lookalikes such as "Notepad--" or "Notepad3".
+            out.push(c);
+            gap = false;
+        } else if c == '-' && chars.peek() == Some(&'-') {
+            // A doubled hyphen is a brand mark too ("Notepad--"); a single
+            // hyphen stays an ordinary word separator.
+            while matches!(chars.peek(), Some('-')) {
+                chars.next();
+            }
+            out.push_str("--");
+            gap = false;
         } else if !out.is_empty() {
             gap = true;
         }
@@ -384,8 +399,12 @@ pub fn matches_normalized(a: &str, b: &str) -> bool {
         return true;
     }
     // "python" qualifies "python 3 15 0": a bare word may only extend with a
-    // version, never with another product name such as "hub" or "canary".
-    if let Some(rest) = long.strip_prefix(short) {
+    // version starting at a word boundary (so "python" is not "pythonista"),
+    // never with another product name such as "hub", "canary" or a glued-on
+    // model suffix such as "notepad3".
+    if let Some(rest) = long.strip_prefix(short)
+        && rest.starts_with(' ')
+    {
         let rest = rest.trim_start();
         return !rest.is_empty() && rest.starts_with(|c: char| c.is_ascii_digit());
     }
@@ -411,6 +430,13 @@ fn segments_with_suffix(v: &str) -> (Vec<u64>, bool) {
         } else {
             if !cur.is_empty() {
                 out.push(cur.parse().unwrap_or(0));
+                suffix = true;
+                break;
+            }
+            if out.is_empty() {
+                // Leading text is a tag prefix such as "RELEASE_", not a build
+                // marker: skip it and parse the first digit run instead.
+                continue;
             }
             suffix = true;
             break;
@@ -503,24 +529,29 @@ impl Inventory {
         if a.is_empty() {
             return None;
         }
-        let mut best: Option<usize> = None;
+        let mut best: Option<(usize, u8)> = None;
         for (idx, n) in self.norm.iter().enumerate() {
             if !matches_normalized(&a, n) {
                 continue;
             }
+            let rank = if *n == a { 2u8 } else { 1u8 };
             let cand = &self.apps[idx];
-            let better = best.is_none_or(|b| {
-                let prev = &self.apps[b];
-                is_newer(&cand.version, &prev.version)
-                    || (cand.version == prev.version
-                        && self.launch_at(idx).is_some()
-                        && self.launch_at(b).is_none())
-            });
+            let better = match best {
+                None => true,
+                Some((_, br)) if br != rank => rank > br,
+                Some((b, _)) => {
+                    let prev = &self.apps[b];
+                    is_newer(&cand.version, &prev.version)
+                        || (cand.version == prev.version
+                            && self.launch_at(idx).is_some()
+                            && self.launch_at(b).is_none())
+                }
+            };
             if better {
-                best = Some(idx);
+                best = Some((idx, rank));
             }
         }
-        if let Some(i) = best {
+        if let Some((i, _)) = best {
             let version = self.apps[i].version.trim().to_string();
             let outdated = shop_version.is_some_and(|v| {
                 !v.trim().is_empty() && !version.is_empty() && is_newer(v, &version)
@@ -855,6 +886,57 @@ mod tests {
         // Winget writes "Notepad-- 版本 3.9.1" into DisplayName, while the
         // store row is just "Notepad--".
         assert!(name_matches("Notepad--", "Notepad-- 版本 3.9.1"));
+    }
+
+    #[test]
+    fn brand_punctuation_keeps_lookalike_products_apart() {
+        // Notepad++, Notepad-- and Notepad3 are three different products that
+        // used to collapse into the same normalised key.
+        assert_ne!(normalize("Notepad++"), normalize("Notepad--"));
+        assert_ne!(normalize("Notepad++"), normalize("Notepad3"));
+        assert_eq!(normalize("Notepad++ (64-bit x64)"), "notepad++");
+        assert_eq!(normalize("Notepad++ (x64)"), "notepad++");
+        assert_eq!(normalize("Notepad-- 版本 3.9.3"), "notepad-- 3 9 3");
+        assert_eq!(normalize("Dev-C++"), "dev c++");
+        assert!(name_matches("Notepad++", "Notepad++ (64-bit x64)"));
+        assert!(name_matches("Notepad++", "Notepad++ (x64)"));
+        assert!(name_matches("Notepad++", "Notepad++ 8.9.9.1"));
+        assert!(!name_matches("Notepad++", "Notepad-- 版本 3.9.3"));
+        assert!(!name_matches("Notepad++", "Notepad3"));
+        assert!(!name_matches("Notepad--", "Notepad3"));
+        assert!(!name_matches("Notepad", "Notepad3"));
+        assert!(name_matches("C#", "C# 12.0"));
+        assert!(!name_matches("C", "C#"));
+    }
+
+    #[test]
+    fn tag_prefixes_still_yield_a_comparable_version() {
+        assert_eq!(segments("RELEASE_7.26.602.1"), vec![7, 26, 602, 1]);
+        assert!(is_newer("8.9.9.1", "RELEASE_7.26.602.1"));
+        assert!(!is_newer("RELEASE_7.26.602.1", "8.9.9.1"));
+    }
+
+    #[test]
+    fn inventory_keeps_similar_named_editors_apart() {
+        let inv = Inventory::new(vec![
+            Installed {
+                name: "Notepad++ (64-bit x64)".into(),
+                version: "8.9.9.1".into(),
+                ..Default::default()
+            },
+            Installed {
+                name: "Notepad-- 版本 3.9.3".into(),
+                version: "3.9.3".into(),
+                ..Default::default()
+            },
+        ]);
+        let pp = inv.status("Notepad++", Some("8.9.9.1")).unwrap();
+        assert_eq!(pp.version, "8.9.9.1");
+        assert!(!pp.outdated);
+        let nd = inv.status("Notepad--", Some("3.9.3")).unwrap();
+        assert_eq!(nd.version, "3.9.3");
+        assert!(!nd.outdated);
+        assert!(inv.status("Notepad3", None).is_none());
     }
 
     #[test]

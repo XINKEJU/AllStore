@@ -6,6 +6,10 @@
 
 ## 1.1.1：界面文案去说明化、编译与 CI 告警清零、文档补充架构图与竞品对比
 
+- **修复相似名称软件互相串扰（Notepad++ / Notepad-- / Notepad3）**：名称归一化此前丢弃了 `+`、`--`、`#` 等品牌符号，`Notepad++`、`Notepad--`、`Notepad3` 都折叠成 `notepad`，导致：目录去重把 GitHub 源的 Notepad++ 当重复项丢掉，搜索和列表里只剩 Notepad--；更新匹配又把本机已装的 Notepad++ 与本机 Notepad-- 交叉比较，在更新页留下一条永远消不掉的「Notepad++ 3.9.3 → 8.9.9.1」。现在：
+  - `installed::normalize` 与 `source::normalise` 保留 `++`、`--`、`#`（单个 `-` 仍是分词符），三个产品各有独立键；
+  - 名称前缀匹配要求版本号从词边界开始（`Notepad` 不再匹配 `Notepad3`），更新匹配与已安装状态改为「完全同名优先于宽松匹配」，再在同档内取最高版本；
+  - 版本解析跳过 `RELEASE_` 之类标签前缀，GitHub 的 `RELEASE_7.26.602.1` 这类版本也能参与比较，不再因解析为空让较高版本行「卡」在最佳匹配上。
 - **编译与 CI 告警清零**：GitHub Actions 升级到 `actions/checkout@v7`、`actions/cache@v6`、`actions/upload-artifact@v7`、`softprops/action-gh-release@v3`，消除旧版 Action 的运行时弃用告警；CI 新增 `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` 文档检查。修复 rustdoc 报出的 5 处未解析文档链接（`library.rs` 的「更新/打开/定位/卸载」与 `source.rs` 的 `model::App`），清理源码目录中残留的空 `src/lib.rs`，恢复 `cargo fmt --check` 通过。本地 `cargo build --all-targets`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo doc` 均为零警告。
 - **界面文案去除说明性与宣传式句子，改为状态与业务术语**：
   - 设置页去掉标题下的说明副标题、自定义来源空态引导语和强调色说明文字；主题、强调色、后台检查、夜间免打扰、开机启动的提示行精简为「主题：跟随系统」「后台检查已开启 · 每 6 小时」「23:00–07:00 暂停检查」「登录后最小化启动」等业务状态；系统动效提示改为「跟随系统「减少动态效果」」。
@@ -14,7 +18,7 @@
   - 更新中心与我的软件：去掉「只在本机比对」「全程在本地完成」「点恢复重新提醒」等解释性尾巴，保留「尚未检查」「上次检查 5 分钟前」「N 项已忽略」「N 个已安装 · 全部为最新」等状态；列表与空态使用同一套业务措辞。
   - 状态栏同类简化（设置、应用详情、网络恢复等不再附带解释）；内置 GitHub 清单的 VS Code 描述改为「微软开源代码编辑器」。
 - **文档**：README 新增软件架构图（Mermaid：界面层、领域层、基础设施层、本机存储、外部来源）、分层模块表、关键数据流、本机数据目录说明、「架构现状评估」与「与同类软件对比」；CONTRIBUTING 更新为 `src/app/` 等现行目录结构与文档检查；IMPROVEMENT_ROADMAP 基线同步到 1.1.1。
-- 回归：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo doc --no-deps`（`-D warnings`）零告警；`cargo test` **263 通过 / 0 失败 / 25 忽略**。
+- 回归：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo doc --no-deps`（`-D warnings`）零告警；`cargo test` **268 通过 / 0 失败 / 25 忽略**（新增品牌符号区分、标签版本解析、相似名称更新匹配去重等单测）。
 
 ## 1.1.0：240Hz 高刷滚动性能与 GitHub 签名直链下载修复
 

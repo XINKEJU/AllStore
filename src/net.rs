@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::Write;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
@@ -138,7 +138,7 @@ fn wstr0(s: &str) -> Vec<u16> {
 
 /// How one request should reach the network, derived from the current user's
 /// Windows proxy settings.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum SessionProxy {
     /// No proxy; connect straight to the host.
     Direct,
@@ -401,22 +401,18 @@ fn resolve_location(base: &str, loc: &str) -> String {
     format!("{}{}/{}", origin, dir, loc)
 }
 
-/// Close every WinHTTP handle even when an early `?` returns.
+/// Close every request-scoped WinHTTP handle even when an early `?` returns.
 ///
-/// Besides handles it owns the UTF-16 buffers that a session's proxy option
-/// points at: WinHTTP does not copy those strings, so they must stay alive
-/// until the handle is closed. Field order guarantees that: `Drop` runs before
-/// the fields are freed.
+/// Sessions are not owned here: they are shared between requests and kept in
+/// the session pool, so an attempt only closes its own connect/request handles.
 struct Handles {
     handles: Vec<*mut c_void>,
-    strings: Vec<Vec<u16>>,
 }
 
 impl Handles {
     fn new() -> Self {
         Self {
             handles: Vec::with_capacity(3),
-            strings: Vec::new(),
         }
     }
     fn add(&mut self, h: *mut c_void) -> Result<*mut c_void, Failure> {
@@ -425,13 +421,6 @@ impl Handles {
         }
         self.handles.push(h);
         Ok(h)
-    }
-    /// Keep `s` alive as a NUL-terminated string for the handles' lifetime.
-    fn keep(&mut self, s: &str) -> *const u16 {
-        let buf = wstr0(s);
-        let ptr = buf.as_ptr();
-        self.strings.push(buf);
-        ptr
     }
 }
 
@@ -560,17 +549,27 @@ fn proxy_rejected(status: u32) -> bool {
     matches!(status, 407 | 502 | 504)
 }
 
+/// Keep a NUL-terminated copy of `s` alive in `strings` and return a pointer
+/// to it. WinHTTP does not copy strings handed to session options, so the
+/// owning [`SharedSession`] must hold them until its handle is closed.
+fn keep_wide(strings: &mut Vec<Vec<u16>>, s: &str) -> *const u16 {
+    let buf = wstr0(s);
+    let ptr = buf.as_ptr();
+    strings.push(buf);
+    ptr
+}
+
 /// Install the session proxy. `Auto` is expressed through `WinHttpOpen`, which
 /// is the only place `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY` is accepted.
-unsafe fn apply_proxy(session: *mut c_void, route: &SessionProxy, handles: &mut Handles) {
+unsafe fn apply_proxy(session: *mut c_void, route: &SessionProxy, strings: &mut Vec<Vec<u16>>) {
     let info = match route {
         SessionProxy::Direct | SessionProxy::Auto => WINHTTP_PROXY_INFO {
             dwAccessType: WINHTTP_ACCESS_TYPE_NO_PROXY,
             ..Default::default()
         },
         SessionProxy::Fixed { proxy, bypass } => {
-            let p = handles.keep(proxy) as *mut u16;
-            let b = bypass.as_deref().map(|v| handles.keep(v) as *mut u16);
+            let p = keep_wide(strings, proxy) as *mut u16;
+            let b = bypass.as_deref().map(|v| keep_wide(strings, v) as *mut u16);
             WINHTTP_PROXY_INFO {
                 dwAccessType: WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                 lpszProxy: PWSTR(p),
@@ -594,6 +593,130 @@ unsafe fn apply_proxy(session: *mut c_void, route: &SessionProxy, handles: &mut 
     {
         log("WARN apply proxy setting failed");
     }
+}
+
+/// Upper bound on cached sessions. Each distinct proxy route gets one entry;
+/// the least recently used one is dropped when the table is full. Active
+/// requests keep an `Arc`, so an evicted session is closed only after they
+/// finish.
+const SESSION_POOL_MAX: usize = 8;
+
+/// WPAD sessions are rebuilt after this long so a proxy that changed while the
+/// app stayed open is picked up again. Fixed and direct routes are keyed by
+/// their exact settings, so a config change already selects another entry.
+const AUTO_SESSION_TTL: Duration = Duration::from_secs(120);
+
+/// A WinHTTP session shared by every request that uses the same proxy route.
+///
+/// WinHTTP pools connections per session, so reusing a session lets repeated
+/// calls to one host keep the TCP/TLS connection and its TLS session ticket
+/// instead of paying for a fresh handshake each time. WinHTTP handles are
+/// documented as thread-safe, which makes sharing one session across worker
+/// threads sound.
+struct SharedSession {
+    handle: *mut c_void,
+    /// Proxy strings the session option points at; WinHTTP does not copy those
+    /// strings, so they must stay alive until the handle is closed.
+    _strings: Vec<Vec<u16>>,
+}
+
+// SAFETY: WinHTTP handles are thread-safe and may be used concurrently.
+unsafe impl Send for SharedSession {}
+unsafe impl Sync for SharedSession {}
+
+impl Drop for SharedSession {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = WinHttpCloseHandle(self.handle);
+        }
+    }
+}
+
+struct PoolEntry {
+    route: SessionProxy,
+    session: Arc<SharedSession>,
+    created: Instant,
+    used: Instant,
+}
+
+type SessionPool = Mutex<Vec<PoolEntry>>;
+
+fn session_pool() -> &'static SessionPool {
+    static POOL: OnceLock<SessionPool> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn open_session(route: &SessionProxy) -> Result<SharedSession, Failure> {
+    unsafe {
+        let access = match route {
+            SessionProxy::Auto => WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            _ => WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        };
+        let handle = WinHttpOpen(
+            &hs("AllStore/1.0"),
+            access,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if handle.is_null() {
+            return Err(Failure::local("网络组件初始化失败，请重启软件"));
+        }
+        let mut strings = Vec::new();
+        if !matches!(route, SessionProxy::Auto) {
+            apply_proxy(handle, route, &mut strings);
+        }
+        Ok(SharedSession {
+            handle,
+            _strings: strings,
+        })
+    }
+}
+
+/// A session for `route`, opening one on first use. A poisoned pool only
+/// costs caching: the caller still gets a working, unshared session.
+fn session_for(route: &SessionProxy) -> Result<Arc<SharedSession>, Failure> {
+    let now = Instant::now();
+    if let Ok(mut pool) = session_pool().lock()
+        && let Some(pos) = pool.iter().position(|e| &e.route == route)
+    {
+        let expired =
+            matches!(route, SessionProxy::Auto) && pool[pos].created.elapsed() >= AUTO_SESSION_TTL;
+        if !expired {
+            pool[pos].used = now;
+            return Ok(pool[pos].session.clone());
+        }
+        pool.remove(pos);
+    }
+    let fresh = Arc::new(open_session(route)?);
+    if let Ok(mut pool) = session_pool().lock() {
+        // Another thread may have opened the same route while this one was
+        // creating its session; converge on the pooled one so the route keeps
+        // a single connection pool.
+        if let Some(existing) = pool
+            .iter()
+            .find(|e| &e.route == route)
+            .map(|e| e.session.clone())
+        {
+            return Ok(existing);
+        }
+        if pool.len() >= SESSION_POOL_MAX
+            && let Some(pos) = pool
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(i, _)| i)
+        {
+            pool.remove(pos);
+        }
+        pool.push(PoolEntry {
+            route: route.clone(),
+            session: fresh.clone(),
+            created: now,
+            used: now,
+        });
+    }
+    Ok(fresh)
 }
 
 /// WinHTTP timeouts (resolve, connect, send, receive) in milliseconds.
@@ -626,22 +749,11 @@ fn one_attempt(
 ) -> Result<OneResp, Failure> {
     unsafe {
         let u = split_url(url).map_err(Failure::link_dead)?;
+        // Declaration order matters: request-scoped handles in `handles` drop
+        // before `session` releases the shared WinHTTP session.
+        let session = session_for(route)?;
         let mut handles = Handles::new();
-        let access = match route {
-            SessionProxy::Auto => WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            _ => WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-        };
-        let session = handles.add(WinHttpOpen(
-            &hs("AllStore/1.0"),
-            access,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ))?;
-        if !matches!(route, SessionProxy::Auto) {
-            apply_proxy(session, route, &mut handles);
-        }
-        let connect = handles.add(WinHttpConnect(session, &hs(&u.host), u.port, 0))?;
+        let connect = handles.add(WinHttpConnect(session.handle, &hs(&u.host), u.port, 0))?;
         let flags = if u.secure {
             WINHTTP_FLAG_SECURE
         } else {
@@ -1625,5 +1737,61 @@ mod tests {
         ] {
             assert_eq!(parse_content_range(bad), None, "must reject {bad}");
         }
+    }
+
+    /// Sessions are shared per proxy route, and evicting one from the table
+    /// must not close a handle that an in-flight request still holds.
+    #[test]
+    fn session_pool_reuses_routes_and_keeps_inflight_handles_open() {
+        let a = session_for(&SessionProxy::Direct).expect("direct session opens");
+        let b = session_for(&SessionProxy::Direct).expect("direct session opens");
+        assert!(Arc::ptr_eq(&a, &b), "the same route must reuse one session");
+        let direct = SessionProxy::Fixed {
+            proxy: "127.0.0.1:40000".into(),
+            bypass: None,
+        };
+        let c = session_for(&direct).expect("fixed session opens");
+        assert!(
+            !Arc::ptr_eq(&a, &c),
+            "a different proxy route gets its own session"
+        );
+        drop(c);
+
+        // A route nobody else holds, then enough new routes to push it out.
+        let victim_route = SessionProxy::Fixed {
+            proxy: "127.0.0.1:40001".into(),
+            bypass: None,
+        };
+        let held = session_for(&victim_route).expect("victim session opens");
+        let mut keep = Vec::new();
+        for i in 0..SESSION_POOL_MAX {
+            let route = SessionProxy::Fixed {
+                proxy: format!("127.0.0.1:{}", 41_000 + i),
+                bypass: None,
+            };
+            keep.push(session_for(&route).expect("new route opens"));
+        }
+        let in_pool = session_pool()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.route == victim_route);
+        assert!(
+            !in_pool,
+            "the oldest route is evicted once the table is full"
+        );
+        assert!(
+            session_pool().lock().unwrap().len() <= SESSION_POOL_MAX,
+            "the pool must stay bounded"
+        );
+        assert_eq!(
+            Arc::strong_count(&held),
+            1,
+            "an evicted session lives on while its request still holds it"
+        );
+        assert!(
+            !held.handle.is_null(),
+            "eviction must not close an in-flight session handle"
+        );
     }
 }

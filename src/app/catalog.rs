@@ -437,6 +437,30 @@ impl AppState {
         self.invalidate();
     }
 
+    /// Rebuild the per-row labels and the installed-state lookup from `apps`.
+    /// Both are pure functions of the row (plus the registry snapshot), so a
+    /// paint never re-runs `html_to_text` or the installed-name match.
+    pub(crate) fn refresh_card_derived(&mut self) {
+        let texts: Vec<CardText> = self.apps.iter().map(CardText::new).collect();
+        let local: Vec<Option<InstalledApp>> = self
+            .apps
+            .iter()
+            .map(|a| self.inventory.status(&a.name, a.version.as_deref()))
+            .collect();
+        self.card_texts = texts;
+        self.card_local = local;
+    }
+
+    /// Re-match the installed snapshot after a registry or Store scan.
+    pub(crate) fn refresh_card_local(&mut self) {
+        let local: Vec<Option<InstalledApp>> = self
+            .apps
+            .iter()
+            .map(|a| self.inventory.status(&a.name, a.version.as_deref()))
+            .collect();
+        self.card_local = local;
+    }
+
     /// Rebuild the visible list from the unfiltered one. Pure in-memory, so
     /// clicking a source chip is instant and never hits the network.
     pub(crate) fn apply_source_filter(&mut self) {
@@ -450,7 +474,7 @@ impl AppState {
             None => self.catalog_all.clone(),
         };
         // Derived labels depend only on the row, so compute them once here.
-        self.card_texts = self.apps.iter().map(CardText::new).collect();
+        self.refresh_card_derived();
         let max = self.max_scroll();
         let v = self.scroll.min(max).max(0);
         self.set_scroll(v);
@@ -516,7 +540,13 @@ impl AppState {
     /// spreads the same work across frames that were going to be drawn anyway.
     pub(super) fn pump_icon_inbox(&mut self) {
         let start = Instant::now();
-        let budget = Duration::from_micros(1500);
+        // While the grid is scrolling the frame budget belongs to motion:
+        // uploads drop to a thin slice and the rest waits for the settle.
+        let budget = if self.scroll_curve.is_some() {
+            Duration::from_micros(450)
+        } else {
+            Duration::from_micros(1500)
+        };
         let mut any = false;
         let mut drained = 0;
         let mut bad = 0;

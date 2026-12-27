@@ -67,6 +67,11 @@ impl AppState {
         let n = hits.len();
         self.search_preview = true;
         self.apps = hits;
+        // Search replaces the list, so its derived labels and installed-state
+        // cache must follow. They used to be left from the previous page: a
+        // search returning more rows than the category it started from read
+        // past the end of the label vector while painting.
+        self.refresh_card_derived();
         // One synthetic entry keeps the chip row honest ("全部源 17")
         // without listing per-source counts that would describe the whole
         // catalog instead of what is on screen.

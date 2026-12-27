@@ -307,7 +307,13 @@ pub fn gh_headers() -> [(&'static str, String); 2] {
 /// the anonymous quota is 60/h, while the release page's asset fragment needs
 /// two requests and has no quota. API first, page as the fallback — and the
 /// answer is cached for a day either way.
-pub fn resolve_github(spec: &str) -> Result<String, String> {
+///
+/// Returns the URL plus the SHA-256 the GitHub release API publishes for that
+/// asset (`digest`), so a freshly resolved download is verified rather than
+/// merely trusted. A cached resolution only carries its URL (the cache has no
+/// digest column, and re-querying the API on every click would burn the
+/// anonymous hourly quota).
+pub fn resolve_github_asset(spec: &str) -> Result<(String, Option<String>), String> {
     let repo = spec.strip_prefix("gh:").unwrap_or(spec).trim();
     if !repo.contains('/') {
         return Err(format!("无法识别的开源地址：{}", spec));
@@ -317,9 +323,9 @@ pub fn resolve_github(spec: &str) -> Result<String, String> {
         && crate::source::now_secs().saturating_sub(e.ts) < GH_TTL
         && !e.url.is_empty()
     {
-        return Ok(e.url.clone());
+        return Ok((e.url.clone(), None));
     }
-    let (url, tag) = gh_latest_asset(repo).map_err(|e| {
+    let (url, tag, hash) = gh_latest_asset(repo).map_err(|e| {
         net::log(&format!("GH {} FAIL {}", repo, e));
         e
     })?;
@@ -332,47 +338,61 @@ pub fn resolve_github(spec: &str) -> Result<String, String> {
         },
     );
     cache.save();
-    net::log(&format!("GH {} -> {}", repo, url));
-    Ok(url)
+    net::log(&format!("GH {} -> {} digest={}", repo, url, hash.is_some()));
+    Ok((url, hash))
 }
 
-fn gh_latest_asset(repo: &str) -> Result<(String, String), String> {
+fn gh_latest_asset(repo: &str) -> Result<(String, String, Option<String>), String> {
     if let Ok(v) = net::get_json_with(
         &format!("https://api.github.com/repos/{}/releases/latest", repo),
         &gh_headers(),
     ) {
-        let tag = v
-            .get("tag_name")
-            .and_then(|x| x.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let assets: Vec<(String, String)> = v
-            .get("assets")
-            .and_then(|a| a.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|a| {
-                Some((
-                    a.get("name")?.as_str()?.to_string(),
-                    a.get("browser_download_url")?.as_str()?.to_string(),
-                ))
-            })
-            .collect();
-        let names: Vec<&str> = assets.iter().map(|(n, _)| n.as_str()).collect();
-        let leaf = repo.rsplit('/').next().unwrap_or(repo);
-        return match pick_windows_asset(&names, leaf) {
-            Some(pick) => {
-                let (_, url) = assets
-                    .iter()
-                    .find(|(n, _)| n == pick)
-                    .ok_or("资产列表不一致")?;
-                Ok((url.clone(), tag))
-            }
-            None if assets.is_empty() => Err("该版本没有任何附件".into()),
-            None => Err("最新版本没有 Windows 安装包".into()),
-        };
+        return pick_release_asset(&v, repo);
     }
-    gh_scrape(repo)
+    gh_scrape(repo).map(|(url, tag)| (url, tag, None))
+}
+
+/// Pick the Windows installer out of a GitHub `releases/latest` document.
+/// The asset's own `digest` is paired with the URL it belongs to (GitHub
+/// publishes `sha256:<hex>`); a malformed or missing digest is ignored rather
+/// than failing the download, which then falls back to signature checks.
+fn pick_release_asset(
+    v: &serde_json::Value,
+    repo: &str,
+) -> Result<(String, String, Option<String>), String> {
+    let tag = v
+        .get("tag_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let assets: Vec<(String, String, Option<String>)> = v
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            Some((
+                a.get("name")?.as_str()?.to_string(),
+                a.get("browser_download_url")?.as_str()?.to_string(),
+                a.get("digest")
+                    .and_then(|d| d.as_str())
+                    .and_then(crate::hash::normalize),
+            ))
+        })
+        .collect();
+    let names: Vec<&str> = assets.iter().map(|(n, _, _)| n.as_str()).collect();
+    let leaf = repo.rsplit('/').next().unwrap_or(repo);
+    match pick_windows_asset(&names, leaf) {
+        Some(pick) => {
+            let (_, url, hash) = assets
+                .iter()
+                .find(|(n, _, _)| n == pick)
+                .ok_or("资产列表不一致")?;
+            Ok((url.clone(), tag, hash.clone()))
+        }
+        None if assets.is_empty() => Err("该版本没有任何附件".into()),
+        None => Err("最新版本没有 Windows 安装包".into()),
+    }
 }
 
 /// Fallback: the release page redirects to `/releases/tag/<tag>`, and the
@@ -432,4 +452,54 @@ pub(crate) fn release_hrefs(html: &str) -> Vec<String> {
         rest = &rest[end..];
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The digest belongs to the asset it sits next to: an MSI row must never
+    /// borrow the EXE's SHA-256 just because both shipped in one release.
+    #[test]
+    fn release_asset_carries_its_own_normalised_digest() {
+        let doc: serde_json::Value = serde_json::from_str(
+            r#"{
+              "tag_name": "v8.9.9.1",
+              "assets": [
+                {"name": "npp.8.9.9.1.Installer.x64.exe",
+                 "browser_download_url": "https://github.com/o/r/releases/download/v8.9.9.1/npp.8.9.9.1.Installer.x64.exe",
+                 "digest": "sha256:CE3267F5C4E7E42F847E00F4B20234DA6150647203033CDDE34A69593EFC3152"},
+                {"name": "npp.8.9.9.1.Installer.x64.msi",
+                 "browser_download_url": "https://github.com/o/r/releases/download/v8.9.9.1/npp.8.9.9.1.Installer.x64.msi",
+                 "digest": "sha256:e3b0607a092ce2604fbdac027db2c94915995e8e568ebd226f8c5493c2f61a80"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let (url, tag, hash) =
+            pick_release_asset(&doc, "notepad-plus-plus/notepad-plus-plus").unwrap();
+        assert_eq!(tag, "v8.9.9.1");
+        assert!(url.ends_with("npp.8.9.9.1.Installer.x64.msi"));
+        assert_eq!(
+            hash.as_deref(),
+            Some("e3b0607a092ce2604fbdac027db2c94915995e8e568ebd226f8c5493c2f61a80")
+        );
+    }
+
+    #[test]
+    fn a_broken_digest_is_ignored_not_fatal() {
+        let doc: serde_json::Value = serde_json::from_str(
+            r#"{
+              "tag_name": "v1.0",
+              "assets": [
+                {"name": "app-setup.exe",
+                 "browser_download_url": "https://github.com/o/r/releases/download/v1.0/app-setup.exe",
+                 "digest": "sha256:not-hex"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let (_, _, hash) = pick_release_asset(&doc, "o/r").unwrap();
+        assert!(hash.is_none());
+    }
 }

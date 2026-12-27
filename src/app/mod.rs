@@ -941,6 +941,15 @@ pub struct AppState {
     /// line). Rebuilt only when the visible list changes, so a per-frame paint
     /// never re-runs `html_to_text` or allocates three Strings per card.
     card_texts: Vec<CardText>,
+    /// Installed-state lookup per card, parallel to `apps`. `Inventory::status`
+    /// normalizes the name and walks the installed snapshot, so doing it for
+    /// every visible card on every frame spent ~milliseconds a second on the
+    /// same strings; rebuild it only when the list or the snapshot changes.
+    card_local: Vec<Option<InstalledApp>>,
+    /// True while the visible steady cards still need to be rasterised into
+    /// the card atlas. Keeps the pacer alive so warming finishes in small
+    /// per-frame slices instead of one long hitch when scrolling stops.
+    card_warm: bool,
     /// Unfiltered result list backing `apps`; switching the source chip only
     /// re-filters this in memory, so no request is issued.
     pub catalog_all: Vec<App>,
@@ -1279,6 +1288,8 @@ impl AppState {
             active_nav: 0,
             apps: Vec::new(),
             card_texts: Vec::new(),
+            card_local: Vec::new(),
+            card_warm: false,
             catalog_all: Vec::new(),
             home: Vec::new(),
             source_filter: None,

@@ -341,6 +341,51 @@ struct TextLayout {
     line_h: f32,
 }
 
+/// One entry of the shaped-text cache: the DirectWrite layout plus the tick
+/// of the last frame that asked for it, so eviction is LRU rather than
+/// all-or-nothing.
+struct LayoutSlot {
+    text: TextLayout,
+    used: u64,
+}
+
+/// A cached card inside the atlas: cell index and last-use stamp.
+struct CardSlot {
+    slot: u32,
+    used: u64,
+}
+
+/// One persistent offscreen surface holding pre-rendered card tiles.
+///
+/// The first version created a fresh `ID2D1BitmapRenderTarget` per card; on
+/// real hardware each creation costs several milliseconds, so every card
+/// scrolled into view produced a dropped frame. A single atlas is allocated
+/// once, cards are painted into free cells, and drawing a card is one
+/// `DrawBitmap` of a sub-rectangle. When every cell has been used the atlas is
+/// rebuilt from scratch — no per-cell clearing is possible in D2D.
+struct CardAtlas {
+    target: ID2D1BitmapRenderTarget,
+    bitmap: ID2D1Bitmap,
+    cols: u32,
+    rows: u32,
+    cell_px_w: u32,
+    cell_px_h: u32,
+    /// Lowest cell index that has never held a card yet.
+    next: u32,
+}
+
+/// Atlas dimensions in physical pixels (4096x2048 BGRA = 32 MB).
+const CARD_ATLAS_W: u32 = 4096;
+const CARD_ATLAS_H: u32 = 2048;
+
+/// Hard ceiling for shaped layouts. Comfortably covers a full-screen grid
+/// plus several screens of scroll history; past it the oldest quarter goes.
+const LAYOUT_CACHE_MAX: usize = 4096;
+/// Layouts untouched for this many lookups are considered cold on overflow.
+/// One full screen issues a few hundred lookups per frame, so this keeps
+/// several frames of scroll history alive without pinning old pages.
+const LAYOUT_HOT_TICKS: u64 = 2048;
+
 impl LayoutKey {
     fn new(
         text: &str,
@@ -386,7 +431,32 @@ pub struct Gfx {
     /// created in unit space and transformed per rectangle, so one brush
     /// serves every card / banner of the same palette.
     gradients: RefCell<HashMap<(u32, u32), ID2D1LinearGradientBrush>>,
-    layouts: HashMap<LayoutKey, TextLayout>,
+    /// Active offscreen card target while a card bitmap is being rasterised.
+    /// All drawing helpers follow it through [`Gfx::target`]; the window
+    /// target is only touched again once the card bitmaps back in the frame.
+    off: Option<ID2D1BitmapRenderTarget>,
+    /// Brushes and gradients belong to the target that created them, so the
+    /// offscreen pass keeps its own short-lived caches, cleared after each
+    /// card. (Reusing a window-target brush on a bitmap target is not allowed.)
+    off_brushes: RefCell<HashMap<u32, ID2D1SolidColorBrush>>,
+    off_gradients: RefCell<HashMap<(u32, u32), ID2D1LinearGradientBrush>>,
+    /// Rasterised cards keyed by the visual signature the caller computed.
+    /// A full-screen grid used to redraw every card's text and chrome each
+    /// frame; scrolling now blits one bitmap per card.
+    cards: HashMap<u64, CardSlot>,
+    card_tick: u64,
+    /// Offscreen atlas the cached cards live in; see [`CardAtlas`].
+    card_atlas: Option<CardAtlas>,
+    /// True while the atlas has an open `BeginDraw` batch that collects every
+    /// tile rasterised in the current frame, closed by `end_card_batch`.
+    card_batch: bool,
+    /// Shaped layouts with a last-use stamp. A large catalog gives every card
+    /// unique text, so a full clear at the cap threw away the rows still on
+    /// screen and re-shaped them the next frame — a multi-millisecond hitch
+    /// each time a fast scroll crossed the threshold. Eviction now only drops
+    /// layouts nobody has touched recently.
+    layouts: HashMap<LayoutKey, LayoutSlot>,
+    layout_tick: u64,
     ellipsis: HashMap<(u32, bool), IDWriteInlineObject>,
     line_heights: HashMap<(u32, bool), f32>,
     pub icons: HashMap<String, ID2D1Bitmap>,
@@ -472,7 +542,15 @@ impl Gfx {
                 icon_fmts: HashMap::new(),
                 brushes: RefCell::new(brushes),
                 gradients: RefCell::new(HashMap::new()),
+                off: None,
+                off_brushes: RefCell::new(HashMap::new()),
+                off_gradients: RefCell::new(HashMap::new()),
+                cards: HashMap::new(),
+                card_tick: 0,
+                card_atlas: None,
+                card_batch: false,
                 layouts: HashMap::with_capacity(256),
+                layout_tick: 0,
                 ellipsis: HashMap::new(),
                 line_heights: HashMap::new(),
                 icons: HashMap::new(),
@@ -525,6 +603,12 @@ impl Gfx {
                 }
             }
             self.gradients.borrow_mut().clear();
+            self.off = None;
+            self.off_brushes.borrow_mut().clear();
+            self.off_gradients.borrow_mut().clear();
+            self.cards.clear();
+            self.card_atlas = None;
+            self.card_batch = false;
             // Bitmaps and layouts belong to the old target / factory state.
             self.icons.clear();
             self.icon_order.clear();
@@ -558,6 +642,12 @@ impl Gfx {
             self.dpi = dpi_x;
             self.scale = dpi_x / 96.0;
             self.layouts.clear();
+            // Card bitmaps were rasterised at the old pixel size.
+            self.cards.clear();
+            self.card_atlas = None;
+            self.card_batch = false;
+            self.off_brushes.borrow_mut().clear();
+            self.off_gradients.borrow_mut().clear();
             // Every cached bitmap was decoded for the old pixel cap. Drop them
             // so the next `queue_icons` re-decodes from the disk cache at the
             // new size: sharp when moving up to a denser monitor, and several
@@ -599,6 +689,11 @@ impl Gfx {
         self.pal = pal;
         self.brushes.borrow_mut().clear();
         self.gradients.borrow_mut().clear();
+        self.cards.clear();
+        self.card_atlas = None;
+        self.card_batch = false;
+        self.off_brushes.borrow_mut().clear();
+        self.off_gradients.borrow_mut().clear();
         let mut map = self.brushes.borrow_mut();
         for c in self.pal.all() {
             unsafe {
@@ -608,6 +703,16 @@ impl Gfx {
             }
         }
         true
+    }
+
+    /// The target currently receiving draw calls: either the window or the
+    /// short-lived offscreen card target. Replaces `self.rt` in every drawing
+    /// helper so the same card code paints both live and into a cached bitmap.
+    fn target(&self) -> &ID2D1RenderTarget {
+        match &self.off {
+            Some(t) => t,
+            None => &self.rt,
+        }
     }
 
     /// Brush for an arbitrary colour. Palette colours are pre-seeded, anything
@@ -621,16 +726,29 @@ impl Gfx {
             quantize_channel(c.2),
             quantize_channel(c.3),
         );
-        if let Some(b) = self.brushes.borrow().get(&c.key()) {
-            return Some(b.clone());
+        let key = c.key();
+        let offscreen = self.off.is_some();
+        {
+            let map = if offscreen {
+                self.off_brushes.borrow()
+            } else {
+                self.brushes.borrow()
+            };
+            if let Some(b) = map.get(&key) {
+                return Some(b.clone());
+            }
         }
-        let b = unsafe { self.rt.CreateSolidColorBrush(&c.d2(), None) }.ok()?;
-        let mut map = self.brushes.borrow_mut();
-        // Palette colours are re-created on demand, so a hard reset is safe.
-        if map.len() >= 512 {
-            map.clear();
+        let b = unsafe { self.target().CreateSolidColorBrush(&c.d2(), None) }.ok()?;
+        if offscreen {
+            self.off_brushes.borrow_mut().insert(key, b.clone());
+        } else {
+            let mut map = self.brushes.borrow_mut();
+            // Palette colours are re-created on demand, so a hard reset is safe.
+            if map.len() >= 512 {
+                map.clear();
+            }
+            map.insert(key, b.clone());
         }
-        map.insert(c.key(), b.clone());
         Some(b)
     }
 
@@ -732,7 +850,7 @@ impl Gfx {
 
     pub fn fill(&self, r: D2D_RECT_F, c: Color) {
         if let Some(b) = self.brush(c) {
-            unsafe { self.rt.FillRectangle(&r, &b) };
+            unsafe { self.target().FillRectangle(&r, &b) };
         }
     }
 
@@ -744,7 +862,7 @@ impl Gfx {
                     radiusX: radius,
                     radiusY: radius,
                 };
-                self.rt.FillRoundedRectangle(&rr, &b);
+                self.target().FillRoundedRectangle(&rr, &b);
             }
         }
     }
@@ -753,7 +871,7 @@ impl Gfx {
     pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, c: Color, width: f32) {
         if let Some(b) = self.brush(c) {
             unsafe {
-                self.rt.DrawLine(
+                self.target().DrawLine(
                     Vector2 { X: x0, Y: y0 },
                     Vector2 { X: x1, Y: y1 },
                     &b,
@@ -776,7 +894,7 @@ impl Gfx {
                     radiusX: radius,
                     radiusY: radius,
                 };
-                self.rt.DrawRoundedRectangle(&rr, &b, width, None);
+                self.target().DrawRoundedRectangle(&rr, &b, width, None);
             }
         }
     }
@@ -804,7 +922,7 @@ impl Gfx {
                 radiusX: radius,
                 radiusY: radius,
             };
-            self.rt.FillRoundedRectangle(&rr, &brush);
+            self.target().FillRoundedRectangle(&rr, &brush);
         }
     }
 
@@ -822,8 +940,16 @@ impl Gfx {
             quantize_channel(bottom.3),
         );
         let key = (top.key(), bottom.key());
-        if let Some(g) = self.gradients.borrow().get(&key) {
-            return Some(g.clone());
+        let offscreen = self.off.is_some();
+        {
+            let map = if offscreen {
+                self.off_gradients.borrow()
+            } else {
+                self.gradients.borrow()
+            };
+            if let Some(g) = map.get(&key) {
+                return Some(g.clone());
+            }
         }
         unsafe {
             let stops = [
@@ -837,7 +963,7 @@ impl Gfx {
                 },
             ];
             let coll = self
-                .rt
+                .target()
                 .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
                 .ok()?;
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
@@ -845,16 +971,20 @@ impl Gfx {
                 endPoint: Vector2 { X: 0.0, Y: 1.0 },
             };
             let brush = self
-                .rt
+                .target()
                 .CreateLinearGradientBrush(&props, None, &coll)
                 .ok()?;
-            let mut map = self.gradients.borrow_mut();
-            // Palette gradients are re-created on demand, so a hard reset is
-            // safe and keeps long hover sessions from growing without bound.
-            if map.len() >= 256 {
-                map.clear();
+            if offscreen {
+                self.off_gradients.borrow_mut().insert(key, brush.clone());
+            } else {
+                let mut map = self.gradients.borrow_mut();
+                // Palette gradients are re-created on demand, so a hard reset is
+                // safe and keeps long hover sessions from growing without bound.
+                if map.len() >= 256 {
+                    map.clear();
+                }
+                map.insert(key, brush.clone());
             }
-            map.insert(key, brush.clone());
             Some(brush)
         }
     }
@@ -870,7 +1000,7 @@ impl Gfx {
             M31: x,
             M32: y,
         };
-        unsafe { self.rt.SetTransform(&m) };
+        unsafe { self.target().SetTransform(&m) };
     }
 
     pub fn reset_transform(&self) {
@@ -882,20 +1012,21 @@ impl Gfx {
             M31: 0.0,
             M32: 0.0,
         };
-        unsafe { self.rt.SetTransform(&m) };
+        unsafe { self.target().SetTransform(&m) };
     }
 
     /// Clip scrolling content to the content pane so long descriptions can
     /// never paint over the header, navigation or status bar.
     pub fn push_clip(&self, r: D2D_RECT_F) {
         unsafe {
-            self.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
+            self.target()
+                .PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
         }
     }
 
     pub fn pop_clip(&self) {
         unsafe {
-            self.rt.PopAxisAlignedClip();
+            self.target().PopAxisAlignedClip();
         }
     }
 
@@ -937,8 +1068,11 @@ impl Gfx {
     /// with a real ellipsis; `wrap = true` uses DirectWrite's own line breaker
     /// and clips to `lines` with an ellipsis on the last visible line.
     fn layout_for(&mut self, key: LayoutKey) -> Option<TextLayout> {
-        if let Some(t) = self.layouts.get(&key) {
-            return Some(t.clone());
+        self.layout_tick += 1;
+        let tick = self.layout_tick;
+        if let Some(slot) = self.layouts.get_mut(&key) {
+            slot.used = tick;
+            return Some(slot.text.clone());
         }
         let width = key.layout_width();
         let f = self.format(key.size, key.bold, false)?;
@@ -975,12 +1109,26 @@ impl Gfx {
                 line_h: lh,
             }
         };
-        // Bounded cache: a generational clear is cheap and avoids unbounded
-        // growth from status strings that change on every progress tick.
-        if self.layouts.len() >= 1024 {
-            self.layouts.clear();
+        // Evict only layouts that have gone cold; the rows on screen were
+        // touched moments ago and must keep their shaped glyph runs.
+        if self.layouts.len() >= LAYOUT_CACHE_MAX {
+            let horizon = self.layout_tick.saturating_sub(LAYOUT_HOT_TICKS);
+            self.layouts.retain(|_, slot| slot.used >= horizon);
+            if self.layouts.len() >= LAYOUT_CACHE_MAX {
+                let recent = self.layout_tick.saturating_sub(256);
+                self.layouts.retain(|_, slot| slot.used >= recent);
+            }
+            if self.layouts.len() >= LAYOUT_CACHE_MAX {
+                self.layouts.clear();
+            }
         }
-        self.layouts.insert(key, tl.clone());
+        self.layouts.insert(
+            key,
+            LayoutSlot {
+                text: tl.clone(),
+                used: tick,
+            },
+        );
         Some(tl)
     }
 
@@ -1006,7 +1154,7 @@ impl Gfx {
     fn draw_layout(&self, t: &TextLayout, x: f32, y: f32, c: Color) {
         let Some(b) = self.brush(c) else { return };
         unsafe {
-            self.rt.DrawTextLayout(
+            self.target().DrawTextLayout(
                 Vector2 { X: x, Y: y },
                 &t.layout,
                 &b,
@@ -1071,7 +1219,7 @@ impl Gfx {
         };
         let Some(b) = self.brush(c) else { return };
         unsafe {
-            self.rt.DrawTextLayout(
+            self.target().DrawTextLayout(
                 Vector2 {
                     X: r.left,
                     Y: r.top,
@@ -1147,13 +1295,20 @@ impl Gfx {
 
     pub fn bitmap(&mut self, key: &str, r: D2D_RECT_F) -> bool {
         if let Some(bmp) = self.icons.get(key) {
-            // Stamp the draw so eviction keeps whatever is on screen.
+            // Stamp the draw so eviction keeps whatever is on screen. Reuse
+            // the entry when it exists: inserting a fresh `String` per card
+            // per frame was one heap allocation for every visible logo.
             self.icon_tick += 1;
             let tick = self.icon_tick;
-            self.icon_used.insert(key.to_string(), tick);
+            match self.icon_used.get_mut(key) {
+                Some(stamp) => *stamp = tick,
+                None => {
+                    self.icon_used.insert(key.to_string(), tick);
+                }
+            }
             let bmp = bmp.clone();
             unsafe {
-                self.rt.DrawBitmap(
+                self.target().DrawBitmap(
                     &bmp,
                     Some(&r as *const D2D_RECT_F),
                     1.0,
@@ -1165,6 +1320,264 @@ impl Gfx {
         } else {
             false
         }
+    }
+
+    /// Rasterise a card into the persistent atlas and cache it under `key`.
+    /// `draw` paints in card-local DIPs (0..w, 0..h) through the same helpers
+    /// the live path uses; `target()` routes them to the atlas surface.
+    /// Returns false when no atlas cell is available, so the caller can fall
+    /// back to painting the card directly.
+    pub fn render_card_bitmap<F>(&mut self, key: u64, w: f32, h: f32, draw: F) -> bool
+    where
+        F: FnOnce(&mut Gfx),
+    {
+        let w = w.max(1.0);
+        let h = h.max(1.0);
+        let scale = self.scale.max(0.01);
+        let cell_px_w = (w * scale).ceil() as u32 + 1;
+        let cell_px_h = (h * scale).ceil() as u32 + 1;
+        let need_new = match &self.card_atlas {
+            Some(a) => a.cell_px_w != cell_px_w || a.cell_px_h != cell_px_h,
+            None => true,
+        };
+        if need_new {
+            self.end_card_batch();
+            if !self.create_card_atlas(cell_px_w, cell_px_h) {
+                return false;
+            }
+        }
+        let (cols, rows, next) = {
+            let Some(atlas) = self.card_atlas.as_ref() else {
+                return false;
+            };
+            (atlas.cols, atlas.rows, atlas.next)
+        };
+        let slot = if next < cols * rows {
+            if let Some(atlas) = self.card_atlas.as_mut() {
+                atlas.next = next + 1;
+            }
+            next
+        } else {
+            // Atlas full: recycle the cell of the least recently drawn card.
+            // It is repainted with the page background below, so none of the
+            // old tile can bleed through the rounded corners.
+            let mut victim: Option<(u64, u64)> = None;
+            for (&k, s) in &self.cards {
+                if victim.is_none_or(|(used, _)| s.used < used) {
+                    victim = Some((s.used, k));
+                }
+            }
+            match victim.and_then(|(_, k)| self.cards.remove(&k)) {
+                Some(s) => s.slot,
+                None => return false,
+            }
+        };
+        let Some(atlas) = self.card_atlas.as_ref() else {
+            return false;
+        };
+        let target = atlas.target.clone();
+        let col = slot % cols;
+        let row = slot / cols;
+        let tx = (col * cell_px_w) as f32 / scale;
+        let ty = (row * cell_px_h) as f32 / scale;
+        if !self.card_batch {
+            if let Some(atlas) = self.card_atlas.as_ref() {
+                unsafe { atlas.target.BeginDraw() };
+            }
+            self.card_batch = true;
+        }
+        self.off = Some(target);
+        unsafe {
+            if let Some(t) = self.off.as_ref() {
+                let m = Matrix3x2 {
+                    M11: 1.0,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: 1.0,
+                    M31: tx,
+                    M32: ty,
+                };
+                t.SetTransform(&m);
+                let clip = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: w,
+                    bottom: h,
+                };
+                t.PushAxisAlignedClip(&clip as *const D2D_RECT_F, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+        }
+        // Opaque background first: it erases whatever this cell held before
+        // and blends seamlessly with the page painted behind the grid.
+        let full = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: w,
+            bottom: h,
+        };
+        self.fill(full, self.pal.bg);
+        draw(self);
+        unsafe {
+            if let Some(t) = self.off.as_ref() {
+                t.PopAxisAlignedClip();
+                let id = Matrix3x2 {
+                    M11: 1.0,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: 1.0,
+                    M31: 0.0,
+                    M32: 0.0,
+                };
+                t.SetTransform(&id);
+            }
+        }
+        self.off = None;
+        self.card_tick += 1;
+        self.cards.insert(
+            key,
+            CardSlot {
+                slot,
+                used: self.card_tick,
+            },
+        );
+        true
+    }
+
+    /// True when `key` already has a tile in the atlas; stamps it as used so
+    /// eviction keeps whatever is on screen. Does not draw anything, letting
+    /// the caller blit all tiles after the atlas batch has been closed.
+    pub fn card_cached(&mut self, key: u64) -> bool {
+        self.card_tick += 1;
+        let tick = self.card_tick;
+        match self.cards.get_mut(&key) {
+            Some(slot) => {
+                slot.used = tick;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Close the per-frame atlas batch. All tiles rasterised since the batch
+    /// opened become visible to `card_bitmap` as soon as `EndDraw` succeeds.
+    pub fn end_card_batch(&mut self) {
+        if !self.card_batch {
+            return;
+        }
+        self.card_batch = false;
+        let failed = match self.card_atlas.as_ref() {
+            Some(atlas) => unsafe { atlas.target.EndDraw(None, None).is_err() },
+            None => true,
+        };
+        if failed {
+            self.card_atlas = None;
+            self.cards.clear();
+            self.off_brushes.borrow_mut().clear();
+            self.off_gradients.borrow_mut().clear();
+        }
+    }
+
+    /// Allocate a fresh atlas sized for cells of `cell_px_w` x `cell_px_h`
+    /// physical pixels. Called on first use and whenever the card size or DPI
+    /// changes; old tiles are dropped with the old surface.
+    fn create_card_atlas(&mut self, cell_px_w: u32, cell_px_h: u32) -> bool {
+        if cell_px_w == 0 || cell_px_h == 0 || cell_px_w > CARD_ATLAS_W || cell_px_h > CARD_ATLAS_H
+        {
+            return false;
+        }
+        let cols = CARD_ATLAS_W / cell_px_w;
+        let rows = CARD_ATLAS_H / cell_px_h;
+        if cols == 0 || rows == 0 {
+            return false;
+        }
+        let px = D2D_SIZE_U {
+            width: CARD_ATLAS_W,
+            height: CARD_ATLAS_H,
+        };
+        let target = unsafe {
+            self.rt.CreateCompatibleRenderTarget(
+                None,
+                Some(&px as *const D2D_SIZE_U),
+                None,
+                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+            )
+        };
+        let Ok(target) = target else {
+            return false;
+        };
+        unsafe {
+            target.BeginDraw();
+            let clear = D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            };
+            target.Clear(Some(&clear as *const D2D1_COLOR_F));
+            if target.EndDraw(None, None).is_err() {
+                return false;
+            }
+        }
+        let Ok(bitmap) = (unsafe { target.GetBitmap() }) else {
+            return false;
+        };
+        self.cards.clear();
+        self.card_tick = 0;
+        self.card_batch = false;
+        self.off_brushes.borrow_mut().clear();
+        self.off_gradients.borrow_mut().clear();
+        self.card_atlas = Some(CardAtlas {
+            target,
+            bitmap,
+            cols,
+            rows,
+            cell_px_w,
+            cell_px_h,
+            next: 0,
+        });
+        true
+    }
+
+    /// Blit a cached card tile into `r`; false means "not cached, paint it
+    /// live". `key` was produced by the caller's visual signature, which
+    /// includes the card width, so the tile always matches `r`.
+    pub fn card_bitmap(&mut self, key: u64, r: D2D_RECT_F) -> bool {
+        let Some(slot) = self.cards.get(&key).map(|s| s.slot) else {
+            return false;
+        };
+        let Some(atlas) = self.card_atlas.as_ref() else {
+            return false;
+        };
+        let scale = self.scale.max(0.01);
+        let cols = atlas.cols;
+        let cw = atlas.cell_px_w;
+        let ch = atlas.cell_px_h;
+        let sx = ((slot % cols) * cw) as f32 / scale;
+        let sy = ((slot / cols) * ch) as f32 / scale;
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        let src = D2D_RECT_F {
+            left: sx,
+            top: sy,
+            right: sx + w,
+            bottom: sy + h,
+        };
+        let bmp = atlas.bitmap.clone();
+        let tick = self.card_tick + 1;
+        self.card_tick = tick;
+        if let Some(s) = self.cards.get_mut(&key) {
+            s.used = tick;
+        }
+        unsafe {
+            self.rt.DrawBitmap(
+                &bmp,
+                Some(&r as *const D2D_RECT_F),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&src as *const D2D_RECT_F),
+            );
+        }
+        true
     }
 
     /// Decode PNG/JPEG bytes through WIC into a premultiplied BGRA D2D bitmap.

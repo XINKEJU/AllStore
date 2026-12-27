@@ -158,10 +158,11 @@ impl AppState {
             self.scroll = self.scroll_frac.round() as i32;
             if self.scroll_trace {
                 net::log(&format!(
-                    "SCROLL t={:.0} pos={:.1} target={:.1}",
+                    "SCROLL t={:.0} pos={:.1} target={:.1} vel={:.0}",
                     c.t0.elapsed().as_secs_f32() * 1000.0,
                     self.scroll_frac,
-                    self.scroll_target
+                    self.scroll_target,
+                    c.velocity(now)
                 ));
             }
             live = true;
@@ -194,7 +195,7 @@ impl AppState {
             // on screen. A recent input request keeps the pacer warm as well,
             // so a touchpad stream does not start a thread per message.
             let warm = self.last_request.elapsed() < Duration::from_millis(200);
-            if self.icon_inbox.is_empty() && !warm {
+            if self.icon_inbox.is_empty() && !warm && !self.card_warm {
                 self.stop_anim();
             }
         }
@@ -867,6 +868,7 @@ impl AppState {
                     // failed query showing results reads as "search worked".
                     self.apps.clear();
                     self.card_texts.clear();
+                    self.card_local.clear();
                     self.load_error = Some(e.clone());
                     self.status = format!("加载失败：{}", e);
                     self.invalidate();

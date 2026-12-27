@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::App;
 use crate::net;
 
-pub use crate::sources::github::{GITHUB, resolve_github};
+pub use crate::sources::github::{GITHUB, resolve_github_asset};
 #[cfg(test)]
 pub use crate::sources::tencent::TENCNET_CATEGORIES;
 #[cfg(test)]
@@ -69,7 +69,7 @@ pub fn resolve_lazy(spec: &str) -> Result<Lazy, String> {
             crate::choco::Install::Embedded { bytes, ext } => Ok(Lazy::Bytes { bytes, ext }),
         };
     }
-    resolve_github(spec).map(|url| Lazy::Link(url, None))
+    resolve_github_asset(spec).map(|(url, hash)| Lazy::Link(url, hash))
 }
 
 /// Tencent category ids shown on pc.qq.com. One request each; the API always

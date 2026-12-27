@@ -56,25 +56,90 @@ fn sanitize(name: &str) -> String {
     short
 }
 
+/// Recognised installer/archive extension of a bare file name.
+fn known_ext(name: &str) -> Option<String> {
+    let (_, ext) = name.rsplit_once('.')?;
+    let ext = ext.to_ascii_lowercase();
+    match ext.as_str() {
+        "exe" | "msi" | "zip" | "7z" | "rar" | "apk" => Some(format!(".{}", ext)),
+        _ => None,
+    }
+}
+
+/// Percent-decode a query string (with `+` as space) without pulling in a
+/// URL crate: the only caller is filename recovery from signed CDN links.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(hi), Some(lo)) = (hi, lo) {
+                    out.push((hi * 16 + lo) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Recover a package name from a signed CDN query string. GitHub release
+/// assets redirect to `release-assets.githubusercontent.com/<guid>?rscd=
+/// attachment%3B+filename%3Dnpp.8.9.9.1.Installer.x64.msi...`: the path loses
+/// the extension, the file name survives percent-encoded in the query.
+fn filename_from_query(query: &str) -> Option<String> {
+    let decoded = percent_decode(query);
+    let lower = decoded.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find("filename=") {
+        let start = from + pos + "filename=".len();
+        let rest = &decoded[start..];
+        let quoted = rest.starts_with('"');
+        let body = if quoted { &rest[1..] } else { rest };
+        let end = if quoted {
+            body.find('"').unwrap_or(body.len())
+        } else {
+            body.find(['&', ';', '"', '\'', ' ']).unwrap_or(body.len())
+        };
+        let name = body[..end].trim();
+        if known_ext(name).is_some() {
+            return Some(name.to_string());
+        }
+        from = start;
+    }
+    None
+}
+
 /// Use the extension of the file the CDN actually serves. Writing every
 /// package as `.exe` breaks `.msi`/`.zip` installers.
 fn extension_of(url: &str) -> String {
-    let path = url
-        .split('?')
-        .next()
-        .unwrap_or(url)
-        .split('#')
-        .next()
-        .unwrap_or(url);
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let path = path.split('#').next().unwrap_or(path);
     let file_name = path.rsplit('/').next().unwrap_or("");
-    let ext = file_name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "exe" | "msi" | "zip" | "7z" | "rar" | "apk" => format!(".{}", ext),
-        _ => ".exe".to_string(),
+    if let Some(ext) = known_ext(file_name) {
+        return ext;
     }
+    if let Some(name) = filename_from_query(query)
+        && let Some(ext) = known_ext(&name)
+    {
+        return ext;
+    }
+    ".exe".to_string()
 }
 
 fn unique_path(dir: &str, stem: &str, ext: &str) -> String {
@@ -235,6 +300,31 @@ fn looks_like_package(file: &mut File, ext: &str) -> bool {
         ".zip" | ".apk" => head.starts_with(b"PK"),
         ".7z" => head.starts_with(b"7z"),
         _ => true,
+    }
+}
+
+/// Identify a package by its magic bytes alone. Used when a signed CDN URL
+/// dropped the file name from the path as well: the bytes, not the URL,
+/// decide how the file is saved and which installer launcher is used.
+fn sniff_package_ext(file: &mut File) -> Option<&'static str> {
+    use std::io::{Read, Seek, SeekFrom};
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut buf = [0u8; 1024];
+    let n = file.read(&mut buf).ok()?;
+    let head = &buf[..n];
+    if head.len() < 4 {
+        return None;
+    }
+    if head[0] == b'M' && head[1] == b'Z' && pe_signature_ok(head) {
+        Some(".exe")
+    } else if head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
+        Some(".msi")
+    } else if head.starts_with(b"PK") {
+        Some(".zip")
+    } else if head.starts_with(&[0x37, 0x7A, 0xBC, 0xAF]) {
+        Some(".7z")
+    } else {
+        None
     }
 }
 
@@ -569,14 +659,29 @@ fn finalize(
             format!("下载不完整：应为 {} 字节，实际 {} 字节", meta.size, total),
         ));
     }
-    let ext = extension_of(&meta.final_url);
+    let mut ext = extension_of(&meta.final_url);
     let mut probe = File::open(tmp)
         .map_err(|e| FinalizeError::keep(FailureKind::Local, format!("无法校验安装包：{}", e)))?;
     if !looks_like_package(&mut probe, &ext) {
-        return Err(FinalizeError::discard(
-            FailureKind::InvalidPackage,
-            "下载内容不是有效的安装包（可能被网络拦截）",
-        ));
+        // The URL can hide the real file type (signed CDN redirects) or a
+        // feed can mislabel a package. Magic bytes are decisive; an HTML
+        // error page matches none of them and is still rejected.
+        match sniff_package_ext(&mut probe) {
+            Some(actual) if !(ext == ".apk" && actual == ".zip") => {
+                net::log(&format!(
+                    "DL ext sniffed name={} url_ext={} actual={}",
+                    name, ext, actual
+                ));
+                ext = actual.to_string();
+            }
+            Some(_) => {}
+            None => {
+                return Err(FinalizeError::discard(
+                    FailureKind::InvalidPackage,
+                    "下载内容不是有效的安装包（可能被网络拦截）",
+                ));
+            }
+        }
     }
     drop(probe);
     // The download only proves the *stream* was complete; check what actually
@@ -776,6 +881,10 @@ impl AppState {
         let t0 = Instant::now();
         self.invalidate_detail_layout();
         self.inventory = Inventory::with_store(snap, crate::appx::cached());
+        // Card rows read a cached installed-state lookup; re-match it against
+        // the fresh snapshot so "已安装 / 更新" badges flip without a repaint
+        // having to walk the registry list per card.
+        self.refresh_card_local();
         let build = t0.elapsed();
         self.last_local_scan = Instant::now();
         if self.update_catalog.is_empty() {
@@ -1564,6 +1673,67 @@ mod tests {
         assert_eq!(extension_of("http://cdn/x/app.msi?token=abc"), ".msi");
         assert_eq!(extension_of("http://cdn/x/a.zip"), ".zip");
         assert_eq!(extension_of("http://cdn/x/download?softid=1"), ".exe");
+    }
+
+    /// GitHub release downloads redirect to a signed URL whose path is a
+    /// GUID with no extension; the real filename only survives in the query.
+    /// Reading the path alone labelled a Notepad++ MSI as `.exe`, and the
+    /// PE check then rejected the perfectly valid package.
+    #[test]
+    fn signed_cdn_query_still_names_the_package() {
+        let gh = "https://release-assets.githubusercontent.com/github-production-release-asset/33014811/57f0db65-a376?sp=r&rscd=attachment%3B+filename%3Dnpp.8.9.9.1.Installer.x64.msi&sig=abc";
+        assert_eq!(extension_of(gh), ".msi");
+        assert_eq!(
+            extension_of(
+                "https://cdn/x/download?response-content-disposition=attachment%3B%20filename%3D%22app%201.2.zip%22"
+            ),
+            ".zip"
+        );
+        assert_eq!(
+            extension_of("https://cdn/x/download?filename=setup.EXE&x=1"),
+            ".exe"
+        );
+        // A `filename=` without a package extension falls back to the default.
+        assert_eq!(
+            extension_of("https://cdn/x/download?filename=readme&softid=1"),
+            ".exe"
+        );
+    }
+
+    #[test]
+    fn sniff_package_ext_reads_magic_bytes() {
+        let cases: [(&[u8], Option<&str>); 5] = [
+            (
+                &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1],
+                Some(".msi"),
+            ),
+            (b"PK\x03\x04rest", Some(".zip")),
+            (&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C], Some(".7z")),
+            (b"<!DOCTYPE html>", None),
+            (&[0x4D, 0x5A, 0, 0], None), // "MZ" without a PE header
+        ];
+        for (i, (bytes, want)) in cases.iter().enumerate() {
+            let path = std::env::temp_dir().join(format!(
+                "allstore-sniff-{}-{}.bin",
+                std::process::id(),
+                i
+            ));
+            std::fs::write(&path, bytes).unwrap();
+            let mut f = File::open(&path).unwrap();
+            assert_eq!(sniff_package_ext(&mut f), *want, "case {i}");
+            let _ = std::fs::remove_file(&path);
+        }
+        // A real DOS/PE head is identified as an executable.
+        let path =
+            std::env::temp_dir().join(format!("allstore-sniff-{}-pe.bin", std::process::id()));
+        let mut exe = vec![0u8; 0x200];
+        exe[..2].copy_from_slice(b"MZ");
+        exe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        exe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        std::fs::write(&path, &exe).unwrap();
+        let mut f = File::open(&path).unwrap();
+        assert_eq!(sniff_package_ext(&mut f), Some(".exe"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

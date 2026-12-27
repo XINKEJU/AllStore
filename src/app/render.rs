@@ -2,15 +2,316 @@
 
 use super::*;
 
-impl AppState {
-    /// True when the card at `i` is a portable package (Scoop `bin` row): its
-    /// download is the deliverable, so the primary button opens the file
-    /// instead of running it.
-    pub(super) fn card_portable(&self, i: usize) -> bool {
-        self.apps.get(i).is_some_and(|a| a.portable)
-    }
+/// Everything the card painter needs to know about a download task, copied
+/// out of `downloads` before the loop so painting can hold `&mut gfx`.
+/// A visible card that needs the live painter this frame (hover, entry
+/// motion, a download, or a steady card whose tile missed the warming budget).
+struct LiveCard {
+    i: usize,
+    card: (f32, f32, f32, f32),
+    hov: f32,
+    glow: f32,
+    eased: f32,
+    button_hover: bool,
+}
 
-    /// The same question for the row the detail page is showing.
+#[derive(Clone)]
+struct CardTask {
+    state: DlState,
+    frac: f32,
+    pct: String,
+    installing: bool,
+    note: Option<String>,
+    error: Option<String>,
+}
+
+/// Hash every input that can change how a steady card looks. Two frames with
+/// the same signature may safely share one cached bitmap; any change (new
+/// text, task state, installed badge, logo arriving, palette, DPI or card
+/// width) produces a fresh key and repaints the card.
+#[allow(clippy::too_many_arguments)]
+fn card_signature(
+    p: &Palette,
+    width: f32,
+    height: f32,
+    scale: f32,
+    a: &App,
+    text: &CardText,
+    local: Option<&InstalledApp>,
+    task: Option<&CardTask>,
+    lift: f32,
+    glow: f32,
+    eased: f32,
+    icon_present: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut has = std::collections::hash_map::DefaultHasher::new();
+    const TAG: u64 = 0x414C_4C53_4341_5244; // "ALLSCARD"
+    TAG.hash(&mut has);
+    width.to_bits().hash(&mut has);
+    height.to_bits().hash(&mut has);
+    scale.to_bits().hash(&mut has);
+    lift.to_bits().hash(&mut has);
+    glow.to_bits().hash(&mut has);
+    eased.to_bits().hash(&mut has);
+    icon_present.hash(&mut has);
+    for c in [
+        p.bg,
+        p.card,
+        p.text,
+        p.sub,
+        p.accent,
+        p.accent_soft,
+        p.border,
+        p.danger,
+        p.success,
+        p.warning,
+        p.subtle,
+        p.on_accent,
+    ] {
+        c.0.to_bits().hash(&mut has);
+        c.1.to_bits().hash(&mut has);
+        c.2.to_bits().hash(&mut has);
+        c.3.to_bits().hash(&mut has);
+    }
+    a.id.hash(&mut has);
+    a.name.hash(&mut has);
+    a.version.hash(&mut has);
+    a.portable.hash(&mut has);
+    a.is_store_row().hash(&mut has);
+    a.logo_url().hash(&mut has);
+    text.subtitle.hash(&mut has);
+    text.score.hash(&mut has);
+    text.price_line.hash(&mut has);
+    match local {
+        None => 0u8.hash(&mut has),
+        Some(info) => {
+            1u8.hash(&mut has);
+            info.version.hash(&mut has);
+            info.outdated.hash(&mut has);
+            matches!(info.launch, Some(Launch::Store(_))).hash(&mut has);
+            info.launch.is_some().hash(&mut has);
+            if let Some(Launch::Exe(path)) = &info.launch {
+                path.hash(&mut has);
+            }
+        }
+    }
+    match task {
+        None => 0u8.hash(&mut has),
+        Some(t) => {
+            1u8.hash(&mut has);
+            std::mem::discriminant(&t.state).hash(&mut has);
+            t.frac.to_bits().hash(&mut has);
+            t.pct.hash(&mut has);
+            t.installing.hash(&mut has);
+            t.note.hash(&mut has);
+            t.error.hash(&mut has);
+        }
+    }
+    has.finish()
+}
+
+/// Paint one card at `card` (absolute DIP rect). Shared by the live path and
+/// the offscreen bitmap cache, so a cached card is identical to a live one
+/// instead of a second implementation drifting from the first.
+#[allow(clippy::too_many_arguments)]
+fn paint_card(
+    gfx: &mut Gfx,
+    p: Palette,
+    card: (f32, f32, f32, f32),
+    a: &App,
+    text: &CardText,
+    local: Option<&InstalledApp>,
+    task: Option<&CardTask>,
+    hov: f32,
+    glow: f32,
+    eased: f32,
+    button_hover: bool,
+) {
+    let (x0, y0, x1, y1) = card;
+    let r = gfx::rect(x0, y0, x1, y1);
+    gfx.vgradient(
+        r,
+        16.0,
+        p.card.mix(p.accent_soft, 0.55 * hov),
+        p.card.mix(p.bg, 0.24).mix(p.accent_soft, 0.40 * hov),
+    );
+    gfx.outline(
+        r,
+        16.0,
+        p.border.mix(p.accent, (hov + glow * 0.30).min(1.0)),
+        0.9 + hov + glow * 0.5,
+    );
+    if glow > 0.02 {
+        let width = (x1 - x0 - 44.0).max(0.0) * eased;
+        gfx.round(
+            gfx::rect(x0 + 22.0, y0 + 2.0, x0 + 22.0 + width, y0 + 4.0),
+            1.0,
+            p.accent.with_alpha((glow * 0.42).min(0.42)),
+        );
+    }
+    let icon = gfx::rect(x0 + 16.0, y0 + 16.0, x0 + 80.0, y0 + 80.0);
+    let key = a.logo_url().unwrap_or("");
+    if !gfx.bitmap(key, icon) {
+        let (tile, ink) = monogram_colors(&p, &a.name);
+        gfx.round(icon, 14.0, tile);
+        let ch: String = a.name.chars().take(1).collect();
+        gfx.center_text(&ch, icon, 24, true, ink);
+    }
+    gfx.text(&a.name, AppState::card_name_rect(card), 15, true, p.text);
+    gfx.paragraph(
+        &text.subtitle,
+        AppState::card_desc_rect(card),
+        12,
+        false,
+        p.sub,
+        2,
+    );
+    gfx.fill(
+        gfx::rect(x0 + 16.0, y0 + 88.0, x1 - 16.0, y0 + 89.0),
+        p.border,
+    );
+    let meta_r = AppState::card_meta_rect(card);
+    let mut cx = meta_r.left;
+    if !text.score.is_empty() {
+        let label = format!("★ {}", text.score);
+        let cw = (gfx.measure_width(&label, 11, true) + 18.0).min(meta_r.right - meta_r.left - 8.0);
+        gfx.round(
+            gfx::rect(cx, meta_r.top + 1.0, cx + cw, meta_r.bottom - 1.0),
+            9.0,
+            p.accent_soft,
+        );
+        gfx.text(
+            &label,
+            gfx::rect(cx + 7.0, meta_r.top, cx + cw - 5.0, meta_r.bottom),
+            11,
+            true,
+            p.accent,
+        );
+        cx += cw + 8.0;
+    }
+    gfx.text(
+        &text.price_line,
+        gfx::rect(cx, meta_r.top, meta_r.right, meta_r.bottom),
+        11,
+        false,
+        p.sub,
+    );
+    let ir = AppState::install_rect(card);
+    if let Some(task) = task {
+        downloads::progress_bar(
+            gfx,
+            p,
+            AppState::card_bar_rect(card),
+            task.frac,
+            if task.state == DlState::Failed {
+                p.danger
+            } else {
+                p.accent
+            },
+        );
+        let status = match task.state {
+            DlState::Downloading => format!("{}  ·  下载中", task.pct),
+            DlState::Queued => "等待下载…".into(),
+            DlState::Paused => format!("{}  ·  已暂停，点击继续", task.pct),
+            DlState::Done if task.note.is_some() => "已下载  ·  安全校验通过".into(),
+            DlState::Done if a.portable => "已下载  ·  点击打开位置".into(),
+            DlState::Done => "已下载  ·  点击安装".into(),
+            DlState::Failed => task
+                .error
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .map(|e| format!("失败：{}", e))
+                .unwrap_or_else(|| "下载失败，可重试".into()),
+            DlState::Canceled => "已取消，可重试".into(),
+        };
+        gfx.text(
+            &status,
+            AppState::card_status_rect(card),
+            11,
+            false,
+            if task.state == DlState::Failed {
+                p.danger
+            } else if task.state == DlState::Done {
+                p.success
+            } else {
+                p.sub
+            },
+        );
+    } else if let Some(info) = local {
+        let version = if info.version.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", info.version)
+        };
+        let in_store = matches!(info.launch, Some(Launch::Store(_)));
+        // The Store never told us the build it would install, so "已是最新"
+        // would be a guess. Keep it short: the status line clips to the
+        // card's third row.
+        let status = if in_store {
+            format!("已安装{}  ·  商店版", version)
+        } else if info.outdated {
+            format!("已安装{}  ·  有新版本", version)
+        } else {
+            format!("已安装{}  ·  已是最新", version)
+        };
+        gfx.text(
+            &status,
+            AppState::card_status_rect(card),
+            11,
+            false,
+            if info.outdated {
+                p.warning
+            } else if in_store {
+                p.sub
+            } else {
+                p.success
+            },
+        );
+    } else {
+        // A portable package is delivered as a file, not installed; saying
+        // "安全下载" here would promise a step that never comes. A packaged
+        // Store app is installed by the Store client itself.
+        let caption = if a.portable {
+            "便携包  ·  保存到下载目录"
+        } else if a.is_store_row() {
+            "微软商店  ·  由商店安装"
+        } else {
+            "官方目录  ·  安全下载"
+        };
+        gfx.text(caption, AppState::card_status_rect(card), 11, false, p.sub);
+    }
+    let busy = task.is_some_and(|t| t.installing);
+    let label = if busy {
+        "安装中…"
+    } else {
+        match task.map(|t| t.state) {
+            Some(DlState::Downloading | DlState::Queued) => "暂停",
+            Some(DlState::Paused) => "继续",
+            Some(DlState::Done) if a.portable => "打开位置",
+            Some(DlState::Done) => "安装",
+            Some(DlState::Failed | DlState::Canceled) => "重试",
+            None => match local {
+                Some(info) if info.outdated => "更新",
+                Some(info) if info.launch.is_some() => "打开",
+                Some(_) => "已安装",
+                None => "获取",
+            },
+        }
+    };
+    draw_button(
+        gfx,
+        p,
+        ir,
+        label,
+        local.is_none_or(|x| x.outdated),
+        button_hover,
+        busy,
+    );
+}
+
+impl AppState {
+    /// Whether the row the detail page is showing is a portable package.
     pub(super) fn detail_portable(&self) -> bool {
         self.apps.get(self.detail_index).is_some_and(|a| a.portable)
     }
@@ -1019,32 +1320,28 @@ impl AppState {
         }
 
         // Resolve task states up front: rendering needs &mut gfx while the
-        // task list is borrowed immutably. Only the visible rows are queried —
-        // `inventory.status` normalizes the store name and linearly walks the
-        // installed snapshot, so doing it for all ~850 rows every frame burned
-        // millions of string comparisons per second for ~20 on-screen cards.
-        // Only the visible slice is stored: allocating two catalog-length
-        // vectors of Options every frame cost more than the lookup it saved
-        // once the catalog passed 800 rows.
+        // task list is borrowed immutably. Only the visible rows are queried;
+        // the installed-state match already happened in `card_local`, so a
+        // paint no longer normalizes a name per card.
         let (lo, hi) = self.visible_card_range(self.apps.len());
         let width = hi.saturating_sub(lo);
-        let mut states: Vec<Option<(DlState, f32, String, bool)>> = vec![None; width];
-        let mut local_states: Vec<Option<InstalledApp>> = vec![None; width];
+        let mut tasks: Vec<Option<CardTask>> = vec![None; width];
         for (i, a) in self.apps.iter().enumerate().take(hi).skip(lo) {
             let slot = i - lo;
-            states[slot] = self
-                .task_for(&a.name)
-                .map(|t| (t.state, t.frac(), t.percent(), t.installing));
-            local_states[slot] = self.inventory.status(&a.name, a.version.as_deref());
+            tasks[slot] = self.task_for(&a.name).map(|t| CardTask {
+                state: t.state,
+                frac: t.frac(),
+                pct: t.percent(),
+                installing: t.installing,
+                note: t.note.clone(),
+                error: t.error.clone(),
+            });
         }
-        let state_at = |i: usize| -> Option<&(DlState, f32, String, bool)> {
-            states.get(i.checked_sub(lo)?).and_then(|x| x.as_ref())
+        let task_at = |i: usize| -> Option<&CardTask> {
+            tasks.get(i.checked_sub(lo)?).and_then(|x| x.as_ref())
         };
-        let local_at = |i: usize| -> Option<&InstalledApp> {
-            local_states
-                .get(i.checked_sub(lo)?)
-                .and_then(|x| x.as_ref())
-        };
+        let local_at =
+            |i: usize| -> Option<&InstalledApp> { self.card_local.get(i).and_then(|x| x.as_ref()) };
 
         // The banner above the grid is fixed, so the grid is clipped to its own
         // band. Without this a card scrolled up *over* the banner and was then
@@ -1084,6 +1381,27 @@ impl AppState {
             return;
         }
 
+        let scale = self.gfx.scale;
+        let anim_settled = self.entry_anim.value >= 1.0;
+        // Card tiles are built inside a fixed per-frame budget: while a scroll
+        // is live that budget is thin so the frame keeps its 240 Hz deadline,
+        // and after the scroll settles the pacer stays alive until the rest of
+        // the visible tiles have been rasterised.
+        //
+        // Tiles that are cached (or were just built) are blitted in a second
+        // pass, after the atlas batch has been closed; cards that need the
+        // live painter (hover, entry motion, downloads, or steady misses over
+        // budget) are painted last so they stay on top of their neighbours.
+        let scrolling = self.scroll_curve.is_some();
+        let warm_start = Instant::now();
+        let warm_budget = if scrolling {
+            Duration::from_micros(1000)
+        } else {
+            Duration::from_micros(2200)
+        };
+        let mut warm_pending = false;
+        let mut blits: Vec<(u64, D2D_RECT_F)> = Vec::with_capacity(width);
+        let mut live: Vec<LiveCard> = Vec::new();
         for (i, a) in self.apps.iter().enumerate().take(hi).skip(lo) {
             let Some(card) = self.card_rect(i) else {
                 continue;
@@ -1102,208 +1420,109 @@ impl AppState {
             let t = (self.entry_anim.value - delay).clamp(0.0, 1.0);
             let eased = 1.0 - (1.0 - t) * (1.0 - t);
             let lift = m.hover_lift * hov - (1.0 - eased) * m.entry_drop;
-            let (x0, y0, x1, y1) = (card.0, card.1 - lift, card.2, card.3 - lift);
-            let card = (x0, y0, x1, y1);
-            let r = gfx::rect(x0, y0, x1, y1);
-            self.gfx.vgradient(
-                r,
-                16.0,
-                p.card.mix(p.accent_soft, 0.55 * hov),
-                p.card.mix(p.bg, 0.24).mix(p.accent_soft, 0.40 * hov),
-            );
             // A short highlight travels across each card as it enters; it is
             // derived from the existing stagger progress, so it costs no extra
             // animation clock and stops completely once the page settles.
             let glow = (eased * (1.0 - eased) * 4.0).max(0.0) * m.glow;
-            self.gfx.outline(
-                r,
-                16.0,
-                p.border.mix(p.accent, (hov + glow * 0.30).min(1.0)),
-                0.9 + hov + glow * 0.5,
-            );
-            if glow > 0.02 {
-                let width = (x1 - x0 - 44.0).max(0.0) * eased;
-                self.gfx.round(
-                    gfx::rect(x0 + 22.0, y0 + 2.0, x0 + 22.0 + width, y0 + 4.0),
-                    1.0,
-                    p.accent.with_alpha((glow * 0.42).min(0.42)),
+            let (x0, y0, x1, y1) = (card.0, card.1 - lift, card.2, card.3 - lift);
+            let card = (x0, y0, x1, y1);
+            let text = &self.card_texts[i];
+            let local = local_at(i);
+            let task = task_at(i);
+            let button_hover = self.hover == Some((HIT_INSTALL, i));
+            // A steady card looks identical from frame to frame, so scrolling
+            // blits one cached tile instead of rebuilding a dozen glyph runs
+            // and shapes. Hovered, animating and actively downloading cards
+            // change every frame and keep the live path.
+            let steady = hov <= 0.001
+                && anim_settled
+                && !button_hover
+                && task.is_none_or(|t| t.state != DlState::Downloading);
+            if steady {
+                let icon_present = a.logo_url().is_some_and(|u| self.gfx.icons.contains_key(u));
+                let key = card_signature(
+                    &p,
+                    x1 - x0,
+                    CARD_H,
+                    scale,
+                    a,
+                    text,
+                    local,
+                    task,
+                    lift,
+                    glow,
+                    eased,
+                    icon_present,
                 );
-            }
-
-            let icon = gfx::rect(x0 + 16.0, y0 + 16.0, x0 + 80.0, y0 + 80.0);
-            let key = a.logo_url().unwrap_or("");
-            if !self.gfx.bitmap(key, icon) {
-                let (tile, ink) = monogram_colors(&p, &a.name);
-                self.gfx.round(icon, 14.0, tile);
-                let ch: String = a.name.chars().take(1).collect();
-                self.gfx.center_text(&ch, icon, 24, true, ink);
-            }
-
-            let name_r = Self::card_name_rect(card);
-            self.gfx.text(&a.name, name_r, 15, true, p.text);
-            let desc_r = Self::card_desc_rect(card);
-            let desc = &self.card_texts[i].subtitle;
-            self.gfx.paragraph(desc, desc_r, 12, false, p.sub, 2);
-            self.gfx.fill(
-                gfx::rect(x0 + 16.0, y0 + 88.0, x1 - 16.0, y0 + 89.0),
-                p.border,
-            );
-
-            // Rating chip + price / size / install count, sized with real
-            // DirectWrite metrics rather than per-character guesses.
-            let meta_r = Self::card_meta_rect(card);
-            let score = &self.card_texts[i].score;
-            let mut cx = meta_r.left;
-            if !score.is_empty() {
-                let label = format!("★ {}", score);
-                let cw = (self.gfx.measure_width(&label, 11, true) + 18.0)
-                    .min(meta_r.right - meta_r.left - 8.0);
-                self.gfx.round(
-                    gfx::rect(cx, meta_r.top + 1.0, cx + cw, meta_r.bottom - 1.0),
-                    9.0,
-                    p.accent_soft,
-                );
-                self.gfx.text(
-                    &label,
-                    gfx::rect(cx + 7.0, meta_r.top, cx + cw - 5.0, meta_r.bottom),
-                    11,
-                    true,
-                    p.accent,
-                );
-                cx += cw + 8.0;
-            }
-            self.gfx.text(
-                &self.card_texts[i].price_line,
-                gfx::rect(cx, meta_r.top, meta_r.right, meta_r.bottom),
-                11,
-                false,
-                p.sub,
-            );
-
-            let ir = Self::install_rect(card);
-            let task = state_at(i);
-            if let Some((state, frac, pct, _)) = task {
-                downloads::progress_bar(
-                    &mut self.gfx,
-                    p,
-                    Self::card_bar_rect(card),
-                    *frac,
-                    if *state == DlState::Failed {
-                        p.danger
-                    } else {
-                        p.accent
-                    },
-                );
-                let text = match state {
-                    DlState::Downloading => format!("{}  ·  下载中", pct),
-                    DlState::Queued => "等待下载…".into(),
-                    DlState::Paused => format!("{}  ·  已暂停，点击继续", pct),
-                    DlState::Done
-                        if self
-                            .apps
-                            .get(i)
-                            .and_then(|a| self.task_for(&a.name))
-                            .and_then(|t| t.note.as_deref())
-                            .is_some() =>
-                    {
-                        "已下载  ·  安全校验通过".into()
-                    }
-                    DlState::Done if self.card_portable(i) => "已下载  ·  点击打开位置".into(),
-                    DlState::Done => "已下载  ·  点击安装".into(),
-                    DlState::Failed => self
-                        .apps
-                        .get(i)
-                        .and_then(|a| self.task_for(&a.name))
-                        .and_then(|t| t.error.as_deref())
-                        .filter(|e| !e.is_empty())
-                        .map(|e| format!("失败：{}", e))
-                        .unwrap_or_else(|| "下载失败，可重试".into()),
-                    DlState::Canceled => "已取消，可重试".into(),
-                };
-                self.gfx.text(
-                    &text,
-                    Self::card_status_rect(card),
-                    11,
-                    false,
-                    if *state == DlState::Failed {
-                        p.danger
-                    } else if *state == DlState::Done {
-                        p.success
-                    } else {
-                        p.sub
-                    },
-                );
-            } else if let Some(info) = local_at(i) {
-                let version = if info.version.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {}", info.version)
-                };
-                let in_store = matches!(info.launch, Some(Launch::Store(_)));
-                let text = if in_store {
-                    // The Store never told us the build it would install, so
-                    // "已是最新" would be a guess. Keep it short: the status
-                    // line clips to the card's third row.
-                    format!("已安装{}  ·  商店版", version)
-                } else if info.outdated {
-                    format!("已安装{}  ·  有新版本", version)
-                } else {
-                    format!("已安装{}  ·  已是最新", version)
-                };
-                self.gfx.text(
-                    &text,
-                    Self::card_status_rect(card),
-                    11,
-                    false,
-                    if info.outdated {
-                        p.warning
-                    } else if in_store {
-                        p.sub
-                    } else {
-                        p.success
-                    },
-                );
-            } else {
-                // A portable package is delivered as a file, not installed;
-                // saying "安全下载" here would promise a step that never comes.
-                // A packaged Store app is installed by the Store client itself.
-                let caption = if self.card_portable(i) {
-                    "便携包  ·  保存到下载目录"
-                } else if self.apps.get(i).is_some_and(|a| a.is_store_row()) {
-                    "微软商店  ·  由商店安装"
-                } else {
-                    "官方目录  ·  安全下载"
-                };
-                self.gfx
-                    .text(caption, Self::card_status_rect(card), 11, false, p.sub);
-            }
-            let local = task.is_none().then(|| local_at(i)).flatten();
-            let busy = task.is_some_and(|t| t.3);
-            let label = if busy {
-                "安装中…"
-            } else {
-                match task.map(|t| t.0) {
-                    Some(DlState::Downloading | DlState::Queued) => "暂停",
-                    Some(DlState::Paused) => "继续",
-                    Some(DlState::Done) if self.card_portable(i) => "打开位置",
-                    Some(DlState::Done) => "安装",
-                    Some(DlState::Failed | DlState::Canceled) => "重试",
-                    None => match local {
-                        Some(info) if info.outdated => "更新",
-                        Some(info) if info.launch.is_some() => "打开",
-                        Some(_) => "已安装",
-                        None => "获取",
-                    },
+                // Two DIPs of transparent margin keep the border stroke and
+                // glow from being clipped at the bitmap edge.
+                const PAD: f32 = 2.0;
+                let dest = gfx::rect(x0 - PAD, y0 - PAD, x1 + PAD, y1 + PAD);
+                if self.gfx.card_cached(key) {
+                    blits.push((key, dest));
+                    continue;
                 }
-            };
-            draw_button(
+                // Missing tile: rasterise it into the atlas while this frame's
+                // warming budget lasts. Once the budget is spent, the live
+                // painter draws the rest of this frame directly; outside a
+                // scroll the pacer keeps running until every visible tile is
+                // warm.
+                if warm_start.elapsed() >= warm_budget {
+                    warm_pending = !scrolling;
+                } else {
+                    let cw = x1 - x0;
+                    let rendered = {
+                        let gfx = &mut self.gfx;
+                        gfx.render_card_bitmap(key, cw + PAD * 2.0, CARD_H + PAD * 2.0, |g| {
+                            paint_card(
+                                g,
+                                p,
+                                (PAD, PAD, PAD + cw, PAD + CARD_H),
+                                a,
+                                text,
+                                local,
+                                task,
+                                0.0,
+                                glow,
+                                eased,
+                                false,
+                            );
+                        })
+                    };
+                    if rendered {
+                        blits.push((key, dest));
+                        continue;
+                    }
+                }
+            }
+            live.push(LiveCard {
+                i,
+                card,
+                hov,
+                glow,
+                eased,
+                button_hover,
+            });
+        }
+        self.card_warm = warm_pending;
+        self.gfx.end_card_batch();
+        for (key, dest) in blits {
+            self.gfx.card_bitmap(key, dest);
+        }
+        for item in live {
+            let i = item.i;
+            paint_card(
                 &mut self.gfx,
                 p,
-                ir,
-                label,
-                local.is_none_or(|x| x.outdated),
-                self.hover == Some((HIT_INSTALL, i)),
-                busy,
+                item.card,
+                &self.apps[i],
+                &self.card_texts[i],
+                local_at(i),
+                task_at(i),
+                item.hov,
+                item.glow,
+                item.eased,
+                item.button_hover,
             );
         }
         self.gfx.pop_clip();

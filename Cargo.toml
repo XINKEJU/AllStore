@@ -1,6 +1,6 @@
 [package]
 name = "allstore"
-version = "1.0.16"
+version = "1.1.0"
 edition = "2024"
 description = "AllStore — a pure, lightweight native Windows app store client"
 authors = ["XINKEJU"]
@@ -48,7 +48,7 @@ windows = { version = "0.62.2", features = [
 windows-numerics = "0.3.1"
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"

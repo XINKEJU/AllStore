@@ -19,6 +19,7 @@ use crate::app::{
     in_rect, post,
 };
 use crate::downloads::{DlState, Progress, fmt_size};
+use crate::failure::{Failure, FailureKind};
 use crate::gfx;
 use crate::installed::{self, Installed, Inventory};
 use crate::net;
@@ -89,13 +90,16 @@ fn unique_path(dir: &str, stem: &str, ext: &str) -> String {
     candidate
 }
 
-/// Incomplete downloads live in the app's own temp folder, not in Downloads:
-/// a cancelled or killed transfer used to leave multi-MB `.part` files in the
-/// user's Downloads folder forever.
-fn temp_dir() -> std::path::PathBuf {
-    let p = std::env::temp_dir().join("AllStore");
-    let _ = std::fs::create_dir_all(&p);
-    p
+/// Partial downloads live beside finished packages in the app's own
+/// `files\downloads` folder, never in the user's Downloads: a cancelled or
+/// killed transfer used to leave multi-MB `.part` files there forever, and the
+/// rename onto the final name now stays on one volume.
+pub(crate) fn temp_dir() -> std::path::PathBuf {
+    crate::persist::downloads_dir().unwrap_or_else(|| {
+        let fallback = std::env::temp_dir().join("AllStore");
+        let _ = std::fs::create_dir_all(&fallback);
+        fallback
+    })
 }
 
 fn tmp_dir_string() -> String {
@@ -255,13 +259,18 @@ fn pe_signature_ok(head: &[u8]) -> bool {
 pub(crate) struct Delivered {
     pub path: String,
     pub note: Option<String>,
+    /// What was actually proven about the landed file: a verified signature,
+    /// a matched digest, or nothing beyond the link.
+    pub trust: crate::trust::Trust,
 }
 
 /// Stream a package to Downloads into a temporary `.part` file, then rename
 /// it only after the size, status code and file signature all check out.
 #[cfg(test)]
 pub(crate) fn download_package(name: &str, url: &str, h: usize) -> Result<String, String> {
-    download_package_ex(name, url, h, None, None, false, None, None, None).map(|d| d.path)
+    download_package_ex(name, url, h, None, None, false, None, None, None)
+        .map(|d| d.path)
+        .map_err(|e| e.message)
 }
 
 /// Task-aware, resumable variant. `resume` asks the server for bytes `[N..]`
@@ -281,9 +290,10 @@ pub(crate) fn download_package_ex(
     expected_hash: Option<&str>,
     publisher: Option<&str>,
     part_key: Option<&str>,
-) -> Result<Delivered, String> {
+) -> Result<Delivered, Failure> {
     let dir = crate::source::load_settings().download_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建下载目录：{}", e))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| Failure::local(format!("无法创建下载目录：{}", e)))?;
     let key = part_key.unwrap_or(url);
     let tmp = part_path(name, key).to_string_lossy().to_string();
     // A nearly full disk fails in the middle of a large installer, after the
@@ -292,10 +302,10 @@ pub(crate) fn download_package_ex(
     if let Some(free) = free_space(&tmp_dir_string())
         && free < DISK_HEADROOM
     {
-        return Err(format!(
+        return Err(Failure::local(format!(
             "磁盘空间不足：临时目录只剩 {}，请清理后重试",
             fmt_size(free)
-        ));
+        )));
     }
     // Existing bytes are the resume offset. A brand-new download starts at 0.
     let existing = if resume { partial_bytes(name, key) } else { 0 };
@@ -309,7 +319,7 @@ pub(crate) fn download_package_ex(
         .create(true)
         .truncate(existing == 0)
         .open(&tmp)
-        .map_err(|e| format!("无法创建文件：{}", e))?;
+        .map_err(|e| Failure::local(format!("无法创建文件：{}", e)))?;
     if existing > 0 {
         use std::io::Seek;
         let _ = file.seek(std::io::SeekFrom::End(0));
@@ -421,9 +431,9 @@ pub(crate) fn download_package_ex(
     let _ = file.flush();
     drop(file);
 
-    let outcome = match space_error.into_inner() {
-        Some(msg) => Err(msg),
-        None => finalize(
+    let (outcome, keep_partial) = match space_error.into_inner() {
+        Some(msg) => (Err(Failure::invalid_package(msg)), true),
+        None => match finalize(
             &fetch,
             total,
             write_error,
@@ -432,23 +442,46 @@ pub(crate) fn download_package_ex(
             name,
             expected_hash,
             publisher,
-        ),
+        ) {
+            Ok(d) => (Ok(d), false),
+            Err(f) => (Err(Failure::new(f.kind, f.message)), f.keep_partial),
+        },
     };
-    if let Err(e) = &outcome {
-        // Keep the partial on a cancellation, transport error or a full disk so
-        // the next "继续" can resume from these bytes. Discard it only when the
-        // bytes themselves are invalid (signature/size mismatch), which would
-        // make every later resume fail on the same corrupt tail.
-        let recoverable = e.contains("中止")
-            || e.contains("失败：")
-            || e.contains("HTTP")
-            || e.contains("空间不足")
-            || e.contains("写盘失败");
-        if !recoverable {
-            let _ = std::fs::remove_file(&tmp);
-        }
+    // Keep the partial on a cancellation, transport error or a full disk so the
+    // next "继续" can resume from these bytes. Discard it only when the bytes
+    // themselves are invalid (signature/size mismatch), which would make every
+    // later resume fail on the same corrupt tail. `finalize` says which is
+    // which instead of the caller guessing from message text.
+    if outcome.is_err() && !keep_partial {
+        let _ = std::fs::remove_file(&tmp);
     }
     outcome
+}
+
+/// Verification failure with the decision on the staged `.part` attached, so
+/// `.part` retention is decided where the failure is classified rather than
+/// by matching Chinese substrings of the message later.
+struct FinalizeError {
+    kind: FailureKind,
+    message: String,
+    keep_partial: bool,
+}
+
+impl FinalizeError {
+    fn keep(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            keep_partial: true,
+        }
+    }
+    fn discard(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            keep_partial: false,
+        }
+    }
 }
 
 /// Compare the bytes on disk with the digest advertised by the source.
@@ -467,8 +500,8 @@ pub(crate) fn verify_hash(
     want: &str,
     name: &str,
     publisher: Option<&str>,
-) -> Result<Option<String>, String> {
-    let actual = crate::hash::sha256_file(std::path::Path::new(tmp))?;
+) -> Result<Option<String>, Failure> {
+    let actual = crate::hash::sha256_file(std::path::Path::new(tmp)).map_err(Failure::local)?;
     if actual.eq_ignore_ascii_case(want) {
         return Ok(None);
     }
@@ -477,10 +510,10 @@ pub(crate) fn verify_hash(
         name, want, actual
     ));
     let Some(claim) = publisher.filter(|p| !p.trim().is_empty()) else {
-        return Err(format!(
+        return Err(Failure::integrity(format!(
             "{} 的安装包校验失败（SHA256 不一致），文件已丢弃，请重新下载",
             name
-        ));
+        )));
     };
     match crate::signature::signer(std::path::Path::new(tmp)) {
         Ok(signer) if crate::signature::names_overlap(&signer, claim) => {
@@ -492,20 +525,20 @@ pub(crate) fn verify_hash(
         }
         // A signature that belongs to someone else is worse than no signature:
         // it proves the bytes are not the vendor's current build.
-        Ok(signer) => Err(format!(
+        Ok(signer) => Err(Failure::integrity(format!(
             "{} 的安装包校验失败（SHA256 不一致），发布者「{}」与来源标注的「{}」不符，文件已丢弃",
             name, signer, claim
-        )),
-        Err(why) => Err(format!(
+        ))),
+        Err(why) => Err(Failure::integrity(format!(
             "{} 的安装包校验失败（SHA256 不一致，{}），文件已丢弃，请重新下载",
             name, why
-        )),
+        ))),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finalize(
-    fetch: &Result<net::Fetch, String>,
+    fetch: &Result<net::Fetch, Failure>,
     total: usize,
     write_error: Option<String>,
     tmp: &str,
@@ -513,33 +546,49 @@ fn finalize(
     name: &str,
     expected_hash: Option<&str>,
     publisher: Option<&str>,
-) -> Result<Delivered, String> {
+) -> Result<Delivered, FinalizeError> {
     if let Some(e) = write_error {
-        return Err(format!("写盘失败：{}", e));
+        return Err(FinalizeError::keep(
+            FailureKind::Local,
+            format!("写盘失败：{}", e),
+        ));
     }
-    let meta = fetch.as_ref().map_err(|e| e.clone())?;
+    let meta = fetch
+        .as_ref()
+        .map_err(|e| FinalizeError::keep(e.kind, e.message.clone()))?;
     if total == 0 {
-        return Err("下载内容为空（服务器未返回安装包）".into());
+        return Err(FinalizeError::discard(
+            FailureKind::InvalidPackage,
+            "下载内容为空（服务器未返回安装包）",
+        ));
     }
     if meta.size > 0 && meta.size != total as u64 {
-        return Err(format!(
-            "下载不完整：应为 {} 字节，实际 {} 字节",
-            meta.size, total
+        // Truncated transfer: the bytes already on disk can still be resumed.
+        return Err(FinalizeError::keep(
+            FailureKind::Transient,
+            format!("下载不完整：应为 {} 字节，实际 {} 字节", meta.size, total),
         ));
     }
     let ext = extension_of(&meta.final_url);
-    let mut probe = File::open(tmp).map_err(|e| format!("无法校验安装包：{}", e))?;
+    let mut probe = File::open(tmp)
+        .map_err(|e| FinalizeError::keep(FailureKind::Local, format!("无法校验安装包：{}", e)))?;
     if !looks_like_package(&mut probe, &ext) {
-        return Err("下载内容不是有效的安装包（可能被网络拦截）".into());
+        return Err(FinalizeError::discard(
+            FailureKind::InvalidPackage,
+            "下载内容不是有效的安装包（可能被网络拦截）",
+        ));
     }
     drop(probe);
     // The download only proves the *stream* was complete; check what actually
     // landed on disk before handing the path to the installer.
     let on_disk = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
     if on_disk == 0 || (meta.total > 0 && on_disk != meta.total) {
-        return Err(format!(
-            "安装包不完整：应为 {} 字节，已写入 {} 字节",
-            meta.total, on_disk
+        return Err(FinalizeError::keep(
+            FailureKind::Transient,
+            format!(
+                "安装包不完整：应为 {} 字节，已写入 {} 字节",
+                meta.total, on_disk
+            ),
         ));
     }
     // The source may publish a digest (Scoop manifests, custom JSON feeds,
@@ -548,7 +597,8 @@ fn finalize(
     // and a corrupted resume. The partial is discarded on mismatch.
     let mut note = None;
     if let Some(want) = expected_hash {
-        note = verify_hash(tmp, want, name, publisher)?;
+        note = verify_hash(tmp, want, name, publisher)
+            .map_err(|e| FinalizeError::discard(e.kind, e.message))?;
     }
     // A rename is free, but a Downloads folder on another volume needs a full
     // second copy of the package.
@@ -556,14 +606,17 @@ fn finalize(
         && let Some(free) = free_space(dir)
         && free < on_disk
     {
-        return Err(format!(
-            "下载目录空间不足：需要 {}，当前可用 {}",
-            fmt_size(on_disk),
-            fmt_size(free)
+        return Err(FinalizeError::keep(
+            FailureKind::Local,
+            format!(
+                "下载目录空间不足：需要 {}，当前可用 {}",
+                fmt_size(on_disk),
+                fmt_size(free)
+            ),
         ));
     }
     let path = unique_path(dir, &sanitize(name), &ext);
-    persist(tmp, &path)?;
+    persist(tmp, &path).map_err(|e| FinalizeError::keep(FailureKind::Local, e))?;
     net::log(&format!(
         "DOWNLOAD ok name={} bytes={} whole={} resumed={} ext={} host={}",
         name,
@@ -573,7 +626,8 @@ fn finalize(
         ext,
         meta.final_url.split('/').nth(2).unwrap_or("?")
     ));
-    Ok(Delivered { path, note })
+    let trust = crate::trust::of_delivery(expected_hash, note.is_some());
+    Ok(Delivered { path, note, trust })
 }
 
 /// Re-check a finished file immediately before it is executed. Restored
@@ -598,7 +652,7 @@ pub(crate) fn save_local_package(
     bytes: &[u8],
     ext: &str,
     expected_hash: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let dir = crate::source::load_settings().download_dir();
     write_package(&dir, name, bytes, ext, expected_hash)
 }
@@ -609,20 +663,21 @@ pub(crate) fn write_package(
     bytes: &[u8],
     ext: &str,
     expected_hash: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     if bytes.is_empty() {
-        return Err(format!("{} 的安装包为空", name));
+        return Err(Failure::invalid_package(format!("{} 的安装包为空", name)));
     }
-    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建下载目录：{}", e))?;
+    std::fs::create_dir_all(dir).map_err(|e| Failure::local(format!("无法创建下载目录：{}", e)))?;
     let tmp = part_path(name, "choco:embedded")
         .to_string_lossy()
         .to_string();
-    std::fs::write(&tmp, bytes).map_err(|e| format!("无法写入临时文件：{}", e))?;
-    let mut probe = File::open(&tmp).map_err(|e| format!("无法校验安装包：{}", e))?;
+    std::fs::write(&tmp, bytes).map_err(|e| Failure::local(format!("无法写入临时文件：{}", e)))?;
+    let mut probe =
+        File::open(&tmp).map_err(|e| Failure::local(format!("无法校验安装包：{}", e)))?;
     if !looks_like_package(&mut probe, ext) {
         drop(probe);
         let _ = std::fs::remove_file(&tmp);
-        return Err("包内文件不是有效的安装程序".into());
+        return Err(Failure::invalid_package("包内文件不是有效的安装程序"));
     }
     drop(probe);
     // Bytes unpacked from the package itself describe themselves, so there is
@@ -634,7 +689,7 @@ pub(crate) fn write_package(
         return Err(e);
     }
     let path = unique_path(dir, &sanitize(name), ext);
-    persist(&tmp, &path)?;
+    persist(&tmp, &path).map_err(Failure::local)?;
     net::log(&format!(
         "DOWNLOAD ok name={} bytes={} ext={} host=choco(embedded)",
         name,
@@ -686,7 +741,6 @@ impl AppState {
     /// now sees the newly written uninstall keys, so the app disappears from
     /// the update list instead of being offered again.
     pub(crate) fn on_install_done(&mut self) {
-        self.finish_installs();
         let changed = self.refresh_updates_local();
         self.status = if changed {
             "安装完成  ·  已刷新本机已安装软件".to_string()
@@ -711,6 +765,9 @@ impl AppState {
             .push_back(Instant::now() + Duration::from_secs(15));
         self.followup_scans
             .push_back(Instant::now() + Duration::from_secs(75));
+        // Release the writer slot and, when something is waiting, start it
+        // right away. This may replace the status above with "正在启动 …".
+        self.finish_installs();
         self.invalidate();
     }
 
@@ -1670,12 +1727,17 @@ mod tests {
         std::fs::write(&path, b"MZ tampered bytes!!").unwrap();
         let err = verify_hash(&path.to_string_lossy(), &good, "工具", None).unwrap_err();
         let _ = std::fs::remove_file(&path);
-        assert!(err.contains("SHA256"), "unexpected error: {err}");
-        assert!(crate::hash::is_mismatch(&err));
+        assert!(
+            err.message.contains("SHA256"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert_eq!(err.kind, FailureKind::Integrity);
+        assert!(!err.retry_same_url());
         assert!(!crate::downloads::link_retryable(
             false,
             "https://cdn/x.exe",
-            &err
+            err.kind
         ));
     }
 
@@ -1709,7 +1771,12 @@ mod tests {
             Some("Contoso Software"),
         )
         .unwrap_err();
-        assert!(err.contains("发布者"), "unexpected refusal: {err}");
+        assert!(
+            err.message.contains("发布者"),
+            "unexpected refusal: {}",
+            err.message
+        );
+        assert_eq!(err.kind, FailureKind::Integrity);
         std::fs::remove_file(path).unwrap();
     }
 }

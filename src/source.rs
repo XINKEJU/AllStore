@@ -21,6 +21,18 @@ use serde::{Deserialize, Serialize};
 use crate::model::App;
 use crate::net;
 
+pub use crate::sources::github::{GITHUB, resolve_github};
+#[cfg(test)]
+pub use crate::sources::tencent::TENCNET_CATEGORIES;
+#[cfg(test)]
+use crate::sources::{
+    custom::parse_custom,
+    github::{
+        GH_SEEDS, GhSeed, VSCODE_USER_SETUP, fetch as github, latest_stable_version,
+        pick_windows_asset, release_hrefs, version_from_tag, vscode_row,
+    },
+};
+
 pub const LENOVO: &str = "联想";
 pub const TENCENT: &str = "腾讯";
 /// Microsoft Store shelf. Fetched through its own cache (see `store`) because
@@ -65,28 +77,6 @@ pub fn resolve_lazy(spec: &str) -> Result<Lazy, String> {
 /// Tencent category id → the category name the sidebar already uses (Lenovo's
 /// vocabulary). Keeping one shared label is what lets a category page mix both
 /// sources with a plain string comparison and no extra request.
-pub(crate) const TENCNET_CATEGORIES: [(u32, &str); 18] = [
-    (1, "聊天社交"),
-    (2, "输入法"),
-    (3, "浏览器"),
-    (4, "下载工具"),
-    (5, "视频软件"),
-    (6, "音乐软件"),
-    (7, "图片图形"),
-    (8, "安全防护"),
-    (9, "解压刻录"),
-    (10, "系统工具"),
-    (11, "驱动工具"),
-    (12, "办公教育"),
-    (13, "编程软件"),
-    (14, "理财金融"),
-    (15, "剪辑工具"),
-    (16, "游戏"),
-    (17, "助手工具"),
-    (18, "桌面美化"),
-];
-
-const TENCENT_LIST: &str = "https://s.pcmgr.qq.com/tapi/web/softlistcgi.php";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomSource {
@@ -144,7 +134,7 @@ pub struct Settings {
     pub accent: AccentMode,
     #[serde(default)]
     pub motion: MotionStyle,
-    /// Empty = `%USERPROFILE%\Downloads`.
+    /// Empty = `%LOCALAPPDATA%\AllStoreiles\downloads`.
     #[serde(default)]
     pub download_dir: String,
     /// 0 = built-in default (3).
@@ -210,14 +200,22 @@ impl Settings {
         }
     }
 
-    /// Download folder, falling back to the standard Downloads directory.
+    /// Download folder, falling back to `files\downloads` inside the app data.
     pub fn download_dir(&self) -> String {
         if !self.download_dir.trim().is_empty() {
             return self.download_dir.trim().to_string();
         }
-        std::env::var("USERPROFILE")
-            .map(|p| format!("{}\\Downloads", p))
-            .unwrap_or_else(|_| ".".into())
+        // Default to the app's own `files\downloads` so clearing the cache
+        // database never touches finished installers, and the `.part` staging
+        // file sits on the same volume as the final rename.
+        crate::persist::downloads_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .or_else(|| {
+                std::env::var("USERPROFILE")
+                    .ok()
+                    .map(|p| format!("{}\\Downloads", p))
+            })
+            .unwrap_or_else(|| ".".into())
     }
 }
 
@@ -246,7 +244,7 @@ const VERDICT_TTL: u64 = 24 * 3600;
 /// Verdicts this old are dropped from the file entirely.
 const VERDICT_KEEP: u64 = 7 * 24 * 3600;
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -556,6 +554,7 @@ pub fn repair_links(token: &str, apps: &mut Vec<App>, note: &mut dyn FnMut(&str)
 
     check.save();
     mirrors.save();
+    invalidate_repair_snapshot();
     if stats.dead > 0 {
         net::log(&format!(
             "REPAIR probed={} dead={} rehomed={} dropped={}",
@@ -604,6 +603,72 @@ fn apply_repairs(
         }
     }
     (kept, rehomed, dropped)
+}
+
+/// Last repair knowledge handed to search. Loading every verdict row and
+/// mirror for each keystroke would make typing lag; the snapshot is refreshed
+/// after a repair pass and expires so newly learned verdicts show up quickly.
+struct RepairCache {
+    loaded_at: std::time::Instant,
+    check: UrlCheck,
+    mirrors: Mirrors,
+}
+
+const REPAIR_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn repair_cell() -> &'static std::sync::Mutex<Option<RepairCache>> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<Option<RepairCache>>> =
+        std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn with_repair_snapshot<T>(f: impl FnOnce(&UrlCheck, &Mirrors) -> T) -> T {
+    let mut guard = repair_cell().lock().unwrap_or_else(|e| e.into_inner());
+    let stale = guard
+        .as_ref()
+        .is_none_or(|c| c.loaded_at.elapsed() > REPAIR_CACHE_TTL);
+    if stale {
+        *guard = Some(RepairCache {
+            loaded_at: std::time::Instant::now(),
+            check: UrlCheck::load(),
+            mirrors: Mirrors::load(),
+        });
+    }
+    let c = guard.as_ref().expect("snapshot filled above");
+    f(&c.check, &c.mirrors)
+}
+
+/// Forget the cached snapshot after a repair pass wrote new verdicts/mirrors.
+fn invalidate_repair_snapshot() {
+    let mut guard = repair_cell().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+/// Apply cached link verdicts and mirrors to rows that never went through the
+/// repair phase — search answers straight from the SQLite index. A dead link
+/// with a learned mirror is swapped in; one without any replacement is
+/// dropped, matching what the browse list already shows.
+fn repair_from_cache(apps: &mut Vec<App>, check: &UrlCheck, mirrors: &Mirrors) -> (usize, usize) {
+    let mut replacements = std::collections::HashMap::new();
+    for a in apps.iter() {
+        if check.verdict(&a.download_url()) == Some(false)
+            && let Some(url) = mirrors.get(&a.name)
+        {
+            replacements.insert(a.name.clone(), url.to_string());
+        }
+    }
+    let (kept, rehomed, dropped) = apply_repairs(
+        std::mem::take(apps),
+        &|a| {
+            a.origin() != LENOVO
+                && a.origin() != SCOOP
+                && !a.is_lazy_link()
+                && check.verdict(&a.download_url()) == Some(false)
+        },
+        &replacements,
+    );
+    *apps = kept;
+    (rehomed, dropped)
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -697,13 +762,17 @@ fn source_is_thin(live: usize, snapshot: usize) -> bool {
 /// name collision because dedup keeps the first occurrence.
 fn restore_thin_sources(
     out: &mut Vec<App>,
-    live_counts: &[(&str, usize)],
+    live_counts: &[(String, usize)],
     cache: Option<&crate::catcache::CatalogCache>,
 ) -> usize {
     let Some(cache) = cache else { return 0 };
     let mut fixed = 0usize;
     for (name, live) in live_counts {
-        let snapshot = cache.apps.iter().filter(|a| a.origin() == *name).count();
+        let snapshot = cache
+            .apps
+            .iter()
+            .filter(|a| a.origin() == name.as_str())
+            .count();
         if source_is_thin(*live, snapshot) {
             net::log(&format!(
                 "SOURCE {name} thin apps={live} snapshot={snapshot} restoring"
@@ -711,7 +780,7 @@ fn restore_thin_sources(
             let rows: Vec<App> = cache
                 .apps
                 .iter()
-                .filter(|a| a.origin() == *name)
+                .filter(|a| a.origin() == name.as_str())
                 .cloned()
                 .collect();
             // A verified shelf is legitimately much smaller than its old
@@ -736,6 +805,26 @@ fn restore_thin_sources(
 /// Fetch every enabled source and merge the results. `progress(done, total)`
 /// counts requests so the UI can show a determinate bar during start-up, while
 /// `note(text)` carries the free-form stage line ("正在确认 227 个下载地址…").
+/// Outcome of fetching one source, distinguishing "unchanged" (HTTP 304) from
+/// a fresh payload and from an error, so the index layer can keep old rows.
+#[derive(Debug)]
+pub enum FetchOutcome {
+    Fresh(Vec<App>, Option<String>, Option<String>),
+    NotModified,
+    Failed(String),
+}
+
+pub(crate) fn fetch_json_cond(url: &str) -> Result<Option<serde_json::Value>, String> {
+    let cond = crate::db::url_conditional_headers(url);
+    match net::fetch_json_conditional(url, &cond)? {
+        net::Conditional::NotModified => Ok(None),
+        net::Conditional::Fresh(v, etag, lm) => {
+            crate::db::save_url_conditional(url, etag, lm);
+            Ok(Some(v))
+        }
+    }
+}
+
 pub fn catalog(
     token: &str,
     progress: &mut (dyn FnMut(usize, usize) + Send),
@@ -763,30 +852,15 @@ fn catalog_inner(
 ) -> Catalog {
     let settings = load_settings();
     let on = |name: &str| !settings.disabled.iter().any(|d| d == name);
-    let mut jobs: Vec<String> = Vec::new();
-    if on(LENOVO) {
-        jobs.push(LENOVO.into());
-    }
-    if on(TENCENT) {
-        jobs.push(TENCENT.into());
-    }
-    if on(GITHUB) {
-        jobs.push(GITHUB.into());
-    }
-    if on(STORE) {
-        jobs.push(STORE.into());
-    }
-    if on(CHOCO) {
-        jobs.push(CHOCO.into());
-    }
-    if on(SCOOP) {
-        jobs.push(SCOOP.into());
-    }
-    for c in &settings.custom {
-        if on(&c.name) {
-            jobs.push(c.name.clone());
-        }
-    }
+    let sources = crate::sources::registry(&settings);
+    // Each job carries the source's declared capability instead of the merger
+    // comparing source ids against STORE/CHOCO/SCOOP.
+    let jobs: Vec<(usize, String, bool)> = sources
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| on(s.id()))
+        .map(|(i, s)| (i, s.id().to_string(), s.is_shelf()))
+        .collect();
     let total = jobs.len().max(1);
     progress(0, total);
 
@@ -804,38 +878,17 @@ fn catalog_inner(
             (progress.lock().unwrap())(done, total);
         }
     };
-    let results: Vec<Result<Vec<App>, String>> = std::thread::scope(|scope| {
+    let results: Vec<(String, bool, FetchOutcome)> = std::thread::scope(|scope| {
         let handles: Vec<_> = jobs
             .iter()
-            .map(|name| {
-                let settings = &settings;
+            .map(|&(index, ref name, shelf)| {
+                let source: &dyn crate::sources::Source = sources[index].as_ref();
                 let tick = &tick;
                 scope.spawn(move || {
-                    let r = if name == LENOVO {
-                        lenovo(token)
-                    } else if name == TENCENT {
-                        tencent()
-                    } else if name == GITHUB {
-                        github()
-                    } else if name == STORE {
-                        Ok(crate::store::cached())
-                    } else if name == CHOCO {
-                        // Only a verified shelf is served here; the first run
-                        // after a refresh warms it in the background and hands
-                        // the rows over when they land (`app::merge_shelf`).
-                        Ok(crate::choco::cached())
-                    } else if name == SCOOP {
-                        // Same two-phase shape: whatever is cached paints now,
-                        // the snapshot refresh lands as a shelf update.
-                        Ok(crate::scoop::cached())
-                    } else {
-                        match settings.custom.iter().find(|c| &c.name == name) {
-                            Some(c) => custom(c),
-                            None => Err("配置已变更".into()),
-                        }
-                    };
+                    let ctx = crate::sources::FetchContext { token };
+                    let r = source.fetch(&ctx).unwrap_or_else(FetchOutcome::Failed);
                     tick();
-                    r
+                    (name.clone(), shelf, r)
                 })
             })
             .collect();
@@ -847,7 +900,12 @@ fn catalog_inner(
                     // A panicked worker never reaches its own tick; keep the
                     // counter honest so the bar still ends at total/total.
                     tick();
-                    Err(format!("{} 暂时无法加载", jobs[i]))
+                    let (_, name, shelf) = &jobs[i];
+                    (
+                        name.clone(),
+                        *shelf,
+                        FetchOutcome::Failed(format!("{} 暂时无法加载", name)),
+                    )
                 })
             })
             .collect()
@@ -857,27 +915,78 @@ fn catalog_inner(
     let mut sources: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    let mut live_counts: Vec<(&str, usize)> = Vec::new();
-    for (name, result) in jobs.iter().zip(results) {
-        match result {
-            Ok(list) if !list.is_empty() => {
+    let mut live_counts: Vec<(String, usize)> = Vec::new();
+    let db_on = crate::db::ready();
+    let snapshot = (!db_on).then(crate::catcache::load).flatten();
+    for (name, shelf, outcome) in results {
+        match outcome {
+            FetchOutcome::Fresh(list, etag, lm) if !list.is_empty() => {
                 net::log(&format!("SOURCE {} apps={}", name, list.len()));
-                sources.push(name.clone());
-                live_counts.push((name.as_str(), list.len()));
-                out.extend(list);
+                live_counts.push((name.clone(), list.len()));
+                let rows = if db_on {
+                    match crate::db::commit_source_apps(
+                        &name,
+                        &list,
+                        etag.as_deref(),
+                        lm.as_deref(),
+                        false,
+                    ) {
+                        crate::db::CommitOutcome::RejectedThin { live, baseline } => {
+                            warnings.push(format!(
+                                "{name} 源只返回 {live}/{baseline} 行，已保留上次目录"
+                            ));
+                            crate::db::source_rows(&name)
+                        }
+                        crate::db::CommitOutcome::Unavailable => list,
+                        _ => crate::db::source_rows(&name),
+                    }
+                } else {
+                    list
+                };
+                if !rows.is_empty() {
+                    sources.push(name);
+                    out.extend(rows);
+                }
             }
-            // A cold Store shelf is expected on the first run of the day: it
-            // warms itself in the background, so it is not a warning.
-            Ok(_) if name == STORE || name == CHOCO || name == SCOOP => {}
-            Ok(_) => {
-                warnings.push(format!("{} 源没有返回任何应用", name));
-                failed.push(name.clone());
+            FetchOutcome::NotModified => {
+                let rows = if db_on {
+                    crate::db::commit_source_apps(&name, &[], None, None, true);
+                    crate::db::source_rows(&name)
+                } else {
+                    Vec::new()
+                };
+                if !rows.is_empty() {
+                    net::log(&format!(
+                        "SOURCE {} 304 not modified rows={}",
+                        name,
+                        rows.len()
+                    ));
+                    sources.push(name);
+                    out.extend(rows);
+                } else {
+                    warnings.push(format!("{name} 源无缓存可用，已跳过"));
+                    failed.push(name);
+                }
             }
-            Err(e) => {
+            // A cold shelf is expected on the first run of the day: it warms
+            // itself in the background, so it is not a warning.
+            FetchOutcome::Fresh(_, _, _) if shelf => {}
+            FetchOutcome::Fresh(_, _, _) => {
+                warnings.push(format!("{name} 源没有返回任何应用"));
+                failed.push(name);
+            }
+            FetchOutcome::Failed(e) => {
                 net::log(&format!("SOURCE {} FAIL {}", name, e));
-                crate::net::log(&format!("SOURCE {} failed: {}", name, e));
-                warnings.push(format!("{} 来源暂时不可用，已跳过", name));
+                crate::db::source_error(&name, &e);
+                warnings.push(format!("{name} 来源暂时不可用，已跳过"));
                 failed.push(name.clone());
+                if db_on {
+                    let rows = crate::db::source_rows(&name);
+                    if !rows.is_empty() {
+                        sources.push(name);
+                        out.extend(rows);
+                    }
+                }
             }
         }
     }
@@ -892,25 +1001,28 @@ fn catalog_inner(
     } else {
         RepairStats::default()
     };
-    // A failed feed must not silently disappear from the comparison: the
-    // first-party Chrome row is what holds back a community mirror claiming
-    // the next major. Restore that feed's rows from the last good snapshot
-    // before deduplication, so live rows still win on a name collision.
-    let cache = crate::catcache::load();
-    let thin_restored = restore_thin_sources(&mut merged, &live_counts, cache.as_ref());
-    if thin_restored > 0 {
-        warnings.push(format!(
-            "网络不稳：{} 个来源只返回了部分目录，已用上次快照补齐",
-            thin_restored
-        ));
-    }
-    let restored =
-        restore_failed_sources(&mut merged, &failed, cache.as_ref(), crate::update::now());
-    if restored > 0 {
-        net::log(&format!(
-            "CATALOG restored={} sources={:?}",
-            restored, failed
-        ));
+    // DB mode isolates each source's rows transactionally above. The snapshot
+    // top-up remains as the degradation path when SQLite is unavailable.
+    if !db_on {
+        let thin_restored = restore_thin_sources(&mut merged, &live_counts, snapshot.as_ref());
+        if thin_restored > 0 {
+            warnings.push(format!(
+                "网络不稳：{} 个来源只返回了部分目录，已用上次快照补齐",
+                thin_restored
+            ));
+        }
+        let restored = restore_failed_sources(
+            &mut merged,
+            &failed,
+            snapshot.as_ref(),
+            crate::update::now(),
+        );
+        if restored > 0 {
+            net::log(&format!(
+                "CATALOG restored={} sources={:?}",
+                restored, failed
+            ));
+        }
     }
     let merged = dedup(merged);
     if repair.dropped > 0 {
@@ -1028,666 +1140,55 @@ pub fn search_local(list: &[App], keyword: &str) -> Vec<App> {
         .collect()
 }
 
-fn lenovo(token: &str) -> Result<Vec<App>, String> {
-    let groups = net::classes(token)?;
-    let mut targets: Vec<(String, String)> = vec![("soft".into(), "-1".into())];
-    if let Some(g) = groups.iter().find(|g| g.code == "soft") {
-        // The six categories used to stop at 音乐软件. PDFgear lives under
-        // 办公教育, Notepad-- and 微信开发者工具 under 编程软件 — all public
-        // rows, just further down the sidebar. Walk the whole tree; batches
-        // of four keep the extra requests off the startup critical path.
-        for c in &g.list {
-            if c.name == "全部" || c.id.is_empty() {
-                continue;
-            }
-            targets.push((g.code.clone(), c.id.clone()));
-        }
+/// Search helper for the UI: query the SQLite index when it is available and
+/// merge the in-memory substring/alias pass (so "chrome" still finds
+/// "谷歌浏览器"), falling back to memory alone when the database is not ready.
+/// Rows are deduplicated by normalised name so a title carried by two feeds or
+/// by both passes appears once. Index rows never went through the repair
+/// phase, so cached verdicts are applied before they are shown.
+pub fn search_pool(list: &[App], keyword: &str) -> Vec<App> {
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return Vec::new();
     }
-    let mut out = Vec::new();
-    let mut failures = 0usize;
-    for batch in targets.chunks(4) {
-        let results: Vec<Result<Vec<App>, String>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = batch
-                .iter()
-                .map(|(code, id)| scope.spawn(move || net::class_apps(token, code, id, 60)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or(Err("分类请求异常".into())))
-                .collect()
-        });
-        for r in results {
-            match r {
-                Ok(list) => out.extend(list),
-                Err(_) => failures += 1,
-            }
-        }
-    }
-    if out.is_empty() && failures > 0 {
-        return Err("目录接口无响应".into());
-    }
-    for a in &mut out {
-        a.source = Some(LENOVO.into());
-    }
-    Ok(out)
-}
-
-/// Tencent's list endpoint. Fields: `s` id, `sn` name, `ver`, `fs` size,
-/// `url` CDN link, `lg` protocol-relative logo, `star` 0-100.
-fn tencent() -> Result<Vec<App>, String> {
+    const LIMIT: usize = 400;
     let mut out: Vec<App> = Vec::new();
-    let mut failures = 0usize;
-    for (cat, label) in TENCNET_CATEGORIES {
-        let url = format!("{}?c={}&p=1&n=60&type=0", TENCENT_LIST, cat);
-        let Ok(v) = net::fetch_json(&url) else {
-            failures += 1;
-            continue;
-        };
-        for item in v
-            .get("list")
-            .and_then(|l| l.as_array())
-            .into_iter()
-            .flatten()
-        {
-            let text = |k: &str| {
-                item.get(k)
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string()
-            };
-            let name = text("sn");
-            let url = text("url");
-            if name.is_empty() || !url.starts_with("http") {
-                continue;
-            }
-            let id = item
-                .get("s")
-                .map(|x| match x {
-                    serde_json::Value::Number(n) => n.to_string(),
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => String::new(),
-                })
-                .unwrap_or_default();
-            if id.is_empty() {
-                continue;
-            }
-            let logo = text("lg");
-            let logo = if logo.starts_with("//") {
-                Some(format!("https:{}", logo))
-            } else if logo.starts_with("http") {
-                Some(logo)
-            } else {
-                None
-            };
-            let star = item.get("star").and_then(|x| x.as_u64()).unwrap_or(0);
-            out.push(App {
-                // Prefix keeps the id unique across sources and tells the
-                // detail page that no rich detail endpoint exists.
-                id: format!("T{}", id),
-                name,
-                introduction: None,
-                desc: Some(format!("腾讯软件中心 · {}", label)),
-                version: Some(text("ver")).filter(|v| !v.is_empty()),
-                size: Some(text("fs")).filter(|s| !s.is_empty()),
-                downloads: None,
-                score: (star > 0).then(|| serde_json::json!(format!("{:.1}", star as f64 / 10.0))),
-                logo,
-                dl_a: Some(url),
-                dl_b: None,
-                is_advert: None,
-                source: Some(TENCENT.into()),
-                category: Some(label.to_string()),
-                hash: None,
-                publisher: None,
-                portable: false,
-            });
-        }
-    }
-    if out.is_empty() {
-        return Err(if failures > 0 {
-            "列表接口无响应".into()
-        } else {
-            "列表为空".to_string()
+    let mut seen = std::collections::HashSet::new();
+    if crate::db::ready() {
+        let mut hits = crate::db::search_apps(kw, LIMIT);
+        with_repair_snapshot(|check, mirrors| {
+            repair_from_cache(&mut hits, check, mirrors);
         });
-    }
-    Ok(out)
-}
-
-// ---------------------------------------------------------------------------
-// GitHub releases — the open-source shelf
-// ---------------------------------------------------------------------------
-
-pub const GITHUB: &str = "GitHub";
-
-/// One line of the built-in open-source catalogue.
-///
-/// The list lives in `assets/github.json` and is compiled into the binary, so
-/// the shelf paints instantly and costs zero requests. Every repo in it was
-/// checked to publish a `.exe`/`.msi` in its latest release; the *link* is not
-/// stored because GitHub's asset URLs carry a version — it is resolved the
-/// first time somebody downloads, then cached for a day.
-#[derive(Debug, Deserialize)]
-struct GhSeed {
-    repo: String,
-    name: String,
-    cat: String,
-    desc: String,
-    /// Release tag recorded when the shelf was curated. Without it a
-    /// GitHub row can never take part in update matching.
-    #[serde(default)]
-    version: Option<String>,
-}
-
-const GH_SEEDS: &str = include_str!("../assets/github.json");
-
-fn github() -> Result<Vec<App>, String> {
-    let seeds: Vec<GhSeed> =
-        serde_json::from_str(GH_SEEDS).map_err(|e| format!("内置开源清单损坏：{}", e))?;
-    let cache = GhCache::load();
-    let mut out = Vec::with_capacity(seeds.len());
-    for s in seeds {
-        let owner = s.repo.split('/').next().unwrap_or("").to_string();
-        out.push(App {
-            id: format!("G{:016x}", hash(&s.repo)),
-            name: s.name,
-            // The curated seed already carries a release tag. Prefer a
-            // freshly resolved one from the download cache, then fall back
-            // to the seed so every GitHub row can take part in matching.
-            version: gh_cached_version(&cache, &s.repo)
-                .or_else(|| s.version.as_deref().and_then(version_from_tag)),
-            // The organisation avatar is the closest thing GitHub has to a
-            // project logo. Ask the avatar CDN directly: `github.com/<owner>.png`
-            // is a 302 pointer to this same host, and on networks where the
-            // main github.com site is slow or blocked that redirect never
-            // resolves, which left every GitHub card on the letter tile.
-            logo: if owner.is_empty() {
-                None
-            } else {
-                Some(format!(
-                    "https://avatars.githubusercontent.com/{}?size=256",
-                    owner
-                ))
-            },
-            desc: Some(s.desc),
-            category: Some(s.cat),
-            dl_a: Some(format!("gh:{}", s.repo)),
-            source: Some(GITHUB.into()),
-            ..Default::default()
-        });
-    }
-    if out.is_empty() {
-        return Err("内置清单为空".into());
-    }
-    if let Some(row) = vscode_row() {
-        out.push(row);
-    }
-    Ok(out)
-}
-
-/// Visual Studio Code ships its installers on the official update CDN: every
-/// GitHub release since 1.146 has zero assets, so the generic release
-/// resolver finds nothing. One request yields the latest version, and a
-/// stable `latest` URL redirects to the current per-user setup — the scope
-/// that needs no admin prompt and cannot clash with a machine install.
-const VSCODE_RELEASES: &str = "https://update.code.visualstudio.com/api/releases/stable";
-const VSCODE_USER_SETUP: &str = "https://update.code.visualstudio.com/latest/win32-x64-user/stable";
-
-/// Latest stable version out of the releases API payload (`["1.149.1", …]`).
-/// Pure so the selection rule is testable without a network.
-fn latest_stable_version(payload: &serde_json::Value) -> Option<String> {
-    payload
-        .as_array()?
-        .first()?
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-}
-
-/// One live row for VS Code. The name keeps "Microsoft … User" so it both
-/// matches the per-user uninstall key ("Microsoft Visual Studio Code (User)")
-/// and dedups away from Lenovo's "Visual Studio Code User" row, whose public
-/// catalogue version often trails a release by a day. A failing version API
-/// must not sink the whole GitHub shelf, so the row is optional.
-fn vscode_row() -> Option<App> {
-    let payload = match net::fetch_json(VSCODE_RELEASES) {
-        Ok(p) => p,
-        Err(e) => {
-            net::log(&format!("VSCODE FAIL {e}"));
-            return None;
-        }
-    };
-    let latest = latest_stable_version(&payload)?;
-    net::log(&format!("VSCODE latest={latest}"));
-    Some(App {
-        id: format!("V{:016x}", hash("microsoft/vscode")),
-        name: "Microsoft Visual Studio Code User".into(),
-        version: Some(latest),
-        logo: Some("https://avatars.githubusercontent.com/microsoft?size=256".into()),
-        desc: Some("微软官方开源代码编辑器（用户版安装包，官方更新通道）".into()),
-        category: Some("编程软件".into()),
-        dl_a: Some(VSCODE_USER_SETUP.into()),
-        source: Some(GITHUB.into()),
-        ..Default::default()
-    })
-}
-
-/// File-name fragments that disqualify an asset: signatures, checksums,
-/// sources, other architectures and packages that cannot be double-clicked.
-const ASSET_BLOCK: [&str; 22] = [
-    ".sig",
-    ".sha",
-    ".asc",
-    "checksums",
-    "arm64",
-    "arm-64",
-    "arm_64",
-    "aarch64",
-    "armv7",
-    "win-arm",
-    "windows-arm",
-    "symbols",
-    "debug",
-    ".pdb",
-    ".nupkg",
-    ".zip",
-    ".7z",
-    ".msix",
-    ".txt",
-    ".json",
-    ".blockmap",
-    "source",
-];
-
-const ASSET_64: [&str; 7] = [
-    "x64", "amd64", "win64", "x86_64", "x86-64", "64-bit", "64bit",
-];
-const ASSET_32: [&str; 8] = [
-    "win32", "i386", "i686", "ia32", "32bit", "32-bit", "x86.exe", "x86.msi",
-];
-const ASSET_INSTALL: [&str; 3] = ["setup", "installer", "install"];
-const ASSET_MEH: [&str; 4] = ["portable", "-cli", "_cli", "patch"];
-
-/// Pick the one asset a user would double-click out of a release's file list.
-///
-/// Pure so it can be unit-tested without a network: the same rule decides what
-/// the download resolves to and what the verifier would have chosen.
-pub(crate) fn pick_windows_asset<'a>(names: &[&'a str], app: &str) -> Option<&'a str> {
-    let key: String = app
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let mut best: Option<(&'a str, f32)> = None;
-    for name in names {
-        let low = name.to_ascii_lowercase();
-        if !(low.ends_with(".exe") || low.ends_with(".msi")) {
-            continue;
-        }
-        if ASSET_BLOCK.iter().any(|b| low.contains(b)) || is_delta_patch(&low) {
-            continue;
-        }
-        let mut s = 0.0f32;
-        if ASSET_64.iter().any(|g| low.contains(g)) {
-            s += 4.0;
-        }
-        if ASSET_32.iter().any(|b| low.contains(b)) {
-            s -= 5.0;
-        }
-        if ASSET_INSTALL.iter().any(|g| low.contains(g)) {
-            s += 3.0;
-        }
-        // When a release ships both install scopes (VS Code does: UserSetup
-        // and Setup), prefer the per-user one — no admin prompt, and it never
-        // spawns a second machine-wide copy next to an existing user install.
-        if low.contains("usersetup") {
-            s += 1.5;
-        }
-        if low.ends_with(".msi") {
-            s += 1.0;
-        }
-        let flat: String = low.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-        if !key.is_empty() && flat.contains(&key) {
-            s += 3.0;
-        }
-        if ASSET_MEH.iter().any(|b| low.contains(b)) {
-            s -= 3.0;
-        }
-        // Shorter names are usually the canonical build.
-        s -= low.len() as f32 / 200.0;
-        if best.is_none_or(|(_, bs)| s > bs) {
-            best = Some((name, s));
-        }
-    }
-    best.map(|(n, _)| n)
-}
-
-/// `1061to1064.exe` is an in-place updater, not an installer.
-fn is_delta_patch(low: &str) -> bool {
-    let b = low.as_bytes();
-    b.windows(3)
-        .any(|w| w[0].is_ascii_digit() && w[1].eq_ignore_ascii_case(&b't') && w[2].is_ascii_digit())
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct GhResolved {
-    url: String,
-    #[serde(default)]
-    tag: String,
-    ts: u64,
-}
-
-/// Repo → installer URL, so a second click on the same card costs nothing.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct GhCache {
-    #[serde(default)]
-    items: std::collections::HashMap<String, GhResolved>,
-}
-
-const GH_TTL: u64 = 24 * 3600;
-
-fn gh_path() -> Option<PathBuf> {
-    let base = std::env::var("LOCALAPPDATA").ok()?;
-    Some(PathBuf::from(base).join("AllStore").join("github.json"))
-}
-
-impl GhCache {
-    fn load() -> Self {
-        if crate::db::ready() {
-            return Self {
-                items: crate::db::gh_all()
-                    .into_iter()
-                    .map(|(repo, (url, tag, ts))| (repo, GhResolved { url, tag, ts }))
-                    .collect(),
-            };
-        }
-        let Some(p) = gh_path() else {
-            return Self::default();
-        };
-        std::fs::read_to_string(p)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
-    fn save(&self) {
-        if crate::db::ready() {
-            let rows: Vec<(String, String, String, u64)> = self
-                .items
-                .iter()
-                .map(|(repo, e)| (repo.clone(), e.url.clone(), e.tag.clone(), e.ts))
-                .collect();
-            let _ = crate::db::save_gh(&rows);
-            return;
-        }
-        let Some(p) = gh_path() else { return };
-        if let Ok(s) = serde_json::to_string(self) {
-            let _ = crate::persist::atomic_write(&p, &s);
-        }
-    }
-}
-
-/// Release tags are written as `v1.19.0`; the comparator strips that marker
-/// itself, but normalising here keeps catalog rows consistent across sources.
-fn version_from_tag(tag: &str) -> Option<String> {
-    let t = tag.trim();
-    let t = t.strip_prefix(['v', 'V']).unwrap_or(t).trim();
-    (!t.is_empty()).then(|| t.to_string())
-}
-
-/// A resolved installer's tag is fresher than the compiled-in seed. Expired
-/// entries are ignored so a long-since-replaced resolution cannot pin a row
-/// to an old build.
-fn gh_cached_version(cache: &GhCache, repo: &str) -> Option<String> {
-    let entry = cache.items.get(repo)?;
-    if now_secs().saturating_sub(entry.ts) >= GH_TTL {
-        return None;
-    }
-    version_from_tag(&entry.tag)
-}
-
-fn gh_headers() -> [(&'static str, String); 2] {
-    [
-        ("User-Agent", "AllStore".into()),
-        ("Accept", "application/vnd.github+json".into()),
-    ]
-}
-
-/// Turn `gh:owner/repo` into today's installer.
-///
-/// Two roads to the same answer: the REST API resolves in one round trip but
-/// the anonymous quota is 60/h, while the release page's asset fragment needs
-/// two requests and has no quota. API first, page as the fallback — and the
-/// answer is cached for a day either way.
-pub fn resolve_github(spec: &str) -> Result<String, String> {
-    let repo = spec.strip_prefix("gh:").unwrap_or(spec).trim();
-    if !repo.contains('/') {
-        return Err(format!("无法识别的开源地址：{}", spec));
-    }
-    let mut cache = GhCache::load();
-    if let Some(e) = cache.items.get(repo)
-        && now_secs().saturating_sub(e.ts) < GH_TTL
-        && !e.url.is_empty()
-    {
-        return Ok(e.url.clone());
-    }
-    let (url, tag) = gh_latest_asset(repo).map_err(|e| {
-        net::log(&format!("GH {} FAIL {}", repo, e));
-        e
-    })?;
-    cache.items.insert(
-        repo.to_string(),
-        GhResolved {
-            url: url.clone(),
-            tag,
-            ts: now_secs(),
-        },
-    );
-    cache.save();
-    net::log(&format!("GH {} -> {}", repo, url));
-    Ok(url)
-}
-
-fn gh_latest_asset(repo: &str) -> Result<(String, String), String> {
-    if let Ok(v) = net::get_json_with(
-        &format!("https://api.github.com/repos/{}/releases/latest", repo),
-        &gh_headers(),
-    ) {
-        let tag = v
-            .get("tag_name")
-            .and_then(|x| x.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let assets: Vec<(String, String)> = v
-            .get("assets")
-            .and_then(|a| a.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|a| {
-                Some((
-                    a.get("name")?.as_str()?.to_string(),
-                    a.get("browser_download_url")?.as_str()?.to_string(),
-                ))
-            })
-            .collect();
-        let names: Vec<&str> = assets.iter().map(|(n, _)| n.as_str()).collect();
-        let leaf = repo.rsplit('/').next().unwrap_or(repo);
-        return match pick_windows_asset(&names, leaf) {
-            Some(pick) => {
-                let (_, url) = assets
-                    .iter()
-                    .find(|(n, _)| n == pick)
-                    .ok_or("资产列表不一致")?;
-                Ok((url.clone(), tag))
+        for a in hits {
+            if seen.insert(normalise(&a.name)) {
+                out.push(a);
             }
-            None if assets.is_empty() => Err("该版本没有任何附件".into()),
-            None => Err("最新版本没有 Windows 安装包".into()),
-        };
-    }
-    gh_scrape(repo)
-}
-
-/// Fallback: the release page redirects to `/releases/tag/<tag>`, and the
-/// asset list lives in the `releases/expanded_assets/<tag>` fragment.
-fn gh_scrape(repo: &str) -> Result<(String, String), String> {
-    let hdrs = gh_headers();
-    let page = net::get_with(
-        &format!("https://github.com/{}/releases/latest", repo),
-        &hdrs,
-    )?;
-    let tag = page
-        .final_url
-        .split_once("/releases/tag/")
-        .map(|(_, t)| t.split(['?', '#']).next().unwrap_or(t).to_string())
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| "该仓库还没有发布版本".to_string())?;
-    let frag = net::get_with(
-        &format!(
-            "https://github.com/{}/releases/expanded_assets/{}",
-            repo,
-            tag.replace(' ', "%20")
-        ),
-        &hdrs,
-    )?;
-    let html = String::from_utf8_lossy(&frag.bytes);
-    let hrefs = release_hrefs(&html);
-    let names: Vec<(&str, &str)> = hrefs
-        .iter()
-        .map(|h| (h.rsplit('/').next().unwrap_or(h), h.as_str()))
-        .collect();
-    let flat: Vec<&str> = names.iter().map(|(n, _)| *n).collect();
-    let leaf = repo.rsplit('/').next().unwrap_or(repo);
-    let pick = pick_windows_asset(&flat, leaf).ok_or("最新版本没有 Windows 安装包")?;
-    let (_, href) = names
-        .iter()
-        .find(|(n, _)| *n == pick)
-        .ok_or("资产列表不一致")?;
-    let url = if href.starts_with("http") {
-        href.to_string()
-    } else {
-        format!("https://github.com{}", href)
-    };
-    Ok((url, tag))
-}
-
-/// Every `href` in a fragment that points at a release asset.
-fn release_hrefs(html: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = html;
-    while let Some(i) = rest.find("href=\"") {
-        rest = &rest[i + "href=\"".len()..];
-        let Some(end) = rest.find('"') else { break };
-        let href = &rest[..end];
-        if href.contains("/releases/download/") && !out.iter().any(|h| h == href) {
-            out.push(href.to_string());
         }
-        rest = &rest[end..];
+    }
+    for a in search_local(list, kw) {
+        if out.len() >= LIMIT {
+            break;
+        }
+        if seen.insert(normalise(&a.name)) {
+            out.push(a);
+        }
     }
     out
-}
-
-/// A custom feed is a JSON array (or `{"apps":[...]}`) whose entries use the
-/// same field names as the store catalog: name, version, url, size, logo,
-/// desc. Anything else is ignored rather than failing the whole source.
-fn custom(src: &CustomSource) -> Result<Vec<App>, String> {
-    let v = net::fetch_json(&src.url)?;
-    let arr = v
-        .as_array()
-        .cloned()
-        .or_else(|| v.get("apps").and_then(|a| a.as_array()).cloned())
-        .ok_or_else(|| "不是数组格式".to_string())?;
-    let mut out = Vec::new();
-    for item in arr {
-        let Some(a) = parse_custom(&item, &src.name) else {
-            continue;
-        };
-        out.push(a);
-    }
-    if out.is_empty() {
-        return Err("没有可用条目".into());
-    }
-    Ok(out)
-}
-
-fn parse_custom(item: &serde_json::Value, source: &str) -> Option<App> {
-    let text = |k: &str| {
-        item.get(k)
-            .and_then(|x| x.as_str())
-            .map(|s| s.trim().to_string())
-    };
-    let name = text("name").filter(|s| !s.is_empty())?;
-    let url = text("url")
-        .or_else(|| text("download"))
-        // `ms:PRODUCTID` is a lazy link: the Store manifest is resolved only
-        // when the user downloads, so the card itself needs no live URL.
-        .filter(|u| {
-            u.starts_with("http") || (u.starts_with("ms:") && crate::msstore::valid_id(u))
-        })?;
-    let id = format!(
-        "C{}",
-        item.get("id")
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{:x}", hash(&format!("{}|{}", source, name))))
-    );
-    Some(App {
-        id,
-        name,
-        introduction: None,
-        desc: text("desc").or_else(|| text("description")),
-        version: text("version"),
-        size: text("size"),
-        downloads: text("downloads"),
-        score: item.get("score").cloned(),
-        logo: text("logo").filter(|l| l.starts_with("http")),
-        dl_a: Some(url),
-        dl_b: None,
-        is_advert: None,
-        source: Some(source.to_string()),
-        category: text("category").map(|c| {
-            if crate::app::CATEGORIES
-                .iter()
-                .any(|item| item.aliases.contains(&c.as_str()))
-            {
-                c
-            } else {
-                crate::classify::category(&format!(
-                    "{} {}",
-                    item.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-                    c
-                ))
-                .to_string()
-            }
-        }),
-        // A malformed digest is ignored (the file is simply not verified)
-        // instead of making every download from the feed fail forever.
-        hash: item
-            .get("hash")
-            .or_else(|| item.get("sha256"))
-            .or_else(|| item.get("sha256sum"))
-            .and_then(|v| v.as_str())
-            .and_then(crate::hash::normalize),
-        // A custom feed may name the vendor; when it does, a stale digest can
-        // be settled by the file's signature instead of failing the download.
-        publisher: text("publisher")
-            .or_else(|| text("author"))
-            .or_else(|| text("vendor")),
-        portable: false,
-    })
-}
-
-fn hash(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in s.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live tests need the full Tencent list; the production path goes through
+    /// the conditional variant, so unwrap a fresh answer here.
+    fn tencent() -> Result<Vec<App>, String> {
+        match crate::sources::tencent::fetch_cond()? {
+            FetchOutcome::Fresh(v, _, _) => Ok(v),
+            FetchOutcome::NotModified => Err("tencent feed reported not modified".into()),
+            FetchOutcome::Failed(e) => Err(e),
+        }
+    }
 
     /// Diagnostic against the real shelves: a package judged unusable must
     /// stay out even when the thin-source top-up runs.
@@ -1875,7 +1376,7 @@ mod tests {
         // Only the "all categories" batch answered: 1 row where the snapshot
         // carried 70. The live row stays first; the snapshot rows follow.
         let mut live = vec![sourced("联想00", LENOVO)];
-        let n = restore_thin_sources(&mut live, &[("联想", 1)], Some(&cache));
+        let n = restore_thin_sources(&mut live, &[("联想".to_string(), 1)], Some(&cache));
         assert_eq!(n, 1);
         assert_eq!(live.len(), 71);
         assert_eq!(live[0].name, "联想00", "live rows stay in front");
@@ -1887,7 +1388,7 @@ mod tests {
             .map(|i| sourced(&format!("联想{i:02}"), LENOVO))
             .collect();
         assert_eq!(
-            restore_thin_sources(&mut partial, &[("联想", 40)], Some(&cache)),
+            restore_thin_sources(&mut partial, &[("联想".to_string(), 40)], Some(&cache)),
             1
         );
         assert_eq!(crate::source::dedup(partial).len(), 71);
@@ -1896,7 +1397,7 @@ mod tests {
             .map(|i| sourced(&format!("联想{i:02}"), LENOVO))
             .collect();
         assert_eq!(
-            restore_thin_sources(&mut healthy, &[("联想", 64)], Some(&cache)),
+            restore_thin_sources(&mut healthy, &[("联想".to_string(), 64)], Some(&cache)),
             0
         );
         assert_eq!(healthy.len(), 64);
@@ -1904,7 +1405,7 @@ mod tests {
         // feed must not get a big stale catalogue glued onto it.
         let mut small = vec![sourced("GitHubA", GITHUB)];
         assert_eq!(
-            restore_thin_sources(&mut small, &[("GitHub", 3)], Some(&cache)),
+            restore_thin_sources(&mut small, &[("GitHub".to_string(), 3)], Some(&cache)),
             0
         );
         assert_eq!(small.len(), 1);
@@ -2014,6 +1515,55 @@ mod tests {
         // GitHub Desktop), so the substring rule stays ahead of the alias
         // rule here.
         assert_eq!(search_local(&list, "git").len(), 1);
+    }
+
+    #[test]
+    fn cached_repairs_rehome_and_drop_dead_search_rows() {
+        let mut check = UrlCheck::default();
+        let mut mirrors = Mirrors::default();
+        check.record("https://dead/qq.exe", false);
+        check.record("https://dead/orphan.exe", false);
+        check.record("https://dead/lenovo.exe", false);
+        mirrors.put("QQ", "https://live/qq.exe");
+        let mut apps = vec![
+            App {
+                id: "T1".into(),
+                name: "QQ".into(),
+                dl_a: Some("https://dead/qq.exe".into()),
+                source: Some(TENCENT.into()),
+                ..Default::default()
+            },
+            App {
+                id: "T2".into(),
+                name: "孤儿".into(),
+                dl_a: Some("https://dead/orphan.exe".into()),
+                source: Some(TENCENT.into()),
+                ..Default::default()
+            },
+            App {
+                id: "T3".into(),
+                name: "正常".into(),
+                dl_a: Some("https://live/ok.exe".into()),
+                source: Some(TENCENT.into()),
+                ..Default::default()
+            },
+            // Lenovo links are minted per request and never probed, so a stale
+            // verdict must not touch (or drop) that row here either.
+            App {
+                id: "L9".into(),
+                name: "联想应用".into(),
+                dl_a: Some("https://dead/lenovo.exe".into()),
+                source: Some(LENOVO.into()),
+                ..Default::default()
+            },
+        ];
+        let (rehomed, dropped) = repair_from_cache(&mut apps, &check, &mirrors);
+        assert_eq!((rehomed, dropped), (1, 1));
+        let qq = apps.iter().find(|a| a.name == "QQ").expect("QQ kept");
+        assert_eq!(qq.download_url(), "https://live/qq.exe");
+        assert!(apps.iter().all(|a| a.name != "孤儿"), "无替代的死链行隐藏");
+        assert!(apps.iter().any(|a| a.name == "正常"));
+        assert!(apps.iter().any(|a| a.name == "联想应用"));
     }
 
     #[test]

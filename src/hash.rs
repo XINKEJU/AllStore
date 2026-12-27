@@ -200,12 +200,6 @@ pub fn normalize(value: &str) -> Option<String> {
     Some(compact.to_ascii_lowercase())
 }
 
-/// A failure message from this module must never be treated as a transient
-/// network error: re-downloading the same bytes can never fix a mismatch.
-pub fn is_mismatch(msg: &str) -> bool {
-    msg.contains("SHA256")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -25,6 +25,12 @@ fn key(url: &str) -> u64 {
 }
 
 fn path(url: &str) -> Option<PathBuf> {
+    Some(crate::persist::icons_dir()?.join(format!("{:016x}.img", key(url))))
+}
+
+/// Pre-1.0.12 location (`AllStore\icons`); read once so an upgrade keeps its
+/// warm icon cache, then moved into `files\icons` on first hit.
+fn legacy_path(url: &str) -> Option<PathBuf> {
     let base = std::env::var("LOCALAPPDATA").ok()?;
     Some(
         PathBuf::from(base)
@@ -51,14 +57,25 @@ fn looks_like_image(b: &[u8]) -> bool {
 /// else (missing, truncated, empty legacy marker) is a cache miss.
 pub fn read(url: &str) -> Option<Vec<u8>> {
     let p = path(url)?;
-    let bytes = std::fs::read(&p).ok()?;
-    if looks_like_image(&bytes) {
-        Some(bytes)
-    } else {
+    if let Ok(bytes) = std::fs::read(&p) {
+        if looks_like_image(&bytes) {
+            return Some(bytes);
+        }
         // Self-heal: drop legacy failure markers and partial writes.
-        let _ = std::fs::remove_file(p);
-        None
+        let _ = std::fs::remove_file(&p);
     }
+    // Migrate a pre-1.0.12 icon once: copy it into the new folder and drop
+    // the old file so the next launch pays nothing.
+    let old = legacy_path(url)?;
+    let bytes = std::fs::read(&old).ok()?;
+    if !looks_like_image(&bytes) {
+        let _ = std::fs::remove_file(&old);
+        return None;
+    }
+    if std::fs::write(&p, &bytes).is_ok() {
+        let _ = std::fs::remove_file(&old);
+    }
+    Some(bytes)
 }
 
 /// Persist an image. Failures are deliberately *not* recorded, so a transient

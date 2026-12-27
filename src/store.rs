@@ -394,20 +394,29 @@ fn now() -> u64 {
 }
 
 fn load_cache() -> Option<(u64, Vec<App>)> {
+    if crate::db::ready()
+        && let Some((ts, payload)) = crate::db::shelf_load(NAME)
+        && let Ok(s) = serde_json::from_value::<Shelf>(payload)
+    {
+        return Some((s.saved_at.max(ts), s.apps));
+    }
     let p = cache_path()?;
     let s: Shelf = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
     Some((s.saved_at, s.apps))
 }
 
 fn save_cache(apps: &[App]) {
-    let Some(p) = cache_path() else { return };
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let shelf = Shelf {
         saved_at: now(),
         apps: apps.to_vec(),
     };
+    if let Ok(v) = serde_json::to_value(&shelf) {
+        crate::db::shelf_save(NAME, &v);
+    }
+    let Some(p) = cache_path() else { return };
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     if let Ok(s) = serde_json::to_string(&shelf) {
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, s).is_ok() {

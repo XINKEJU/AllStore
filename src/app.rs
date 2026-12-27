@@ -50,6 +50,8 @@ pub const WM_APP_DL_DONE: u32 = 0x8000 + 10;
 pub const WM_APP_FALLBACK: u32 = 0x8000 + 12;
 /// The installer launched from the download page has exited; rescan locally.
 pub const WM_APP_INSTALL_DONE: u32 = 0x8000 + 13;
+/// Worker thread finished validating and launching an installer.
+pub const WM_APP_INSTALL_STARTED: u32 = 0x8000 + 20;
 /// Result of the background check for a newer AllStore build.
 pub const WM_APP_SELFUPDATE: u32 = 0x8000 + 14;
 /// Local uninstall-key snapshot collected off the UI thread.
@@ -467,6 +469,12 @@ pub const HIT_SET_QUIET: u8 = 50;
 pub const HIT_SET_ACCENT: u8 = 51;
 /// "Start with Windows" chips on the settings page.
 pub const HIT_SET_STARTUP: u8 = 52;
+/// Diagnostics panel buttons: clear cache, rebuild index, re-import legacy
+/// JSON, export a diagnostics bundle.
+pub const HIT_SET_CLEAR_CACHE: u8 = 53;
+pub const HIT_SET_REBUILD: u8 = 54;
+pub const HIT_SET_IMPORT_JSON: u8 = 55;
+pub const HIT_SET_EXPORT_DIAG: u8 = 56;
 /// The thin scroll indicator is a real control: click the track to jump,
 /// drag the thumb to scroll continuously.
 pub const HIT_SCROLL_BAR: u8 = 47;
@@ -510,12 +518,25 @@ pub enum Payload {
         id: u64,
         /// `Delivered` rather than a bare path: the note explains a file that
         /// was accepted on its signature after the source's digest went stale.
-        result: Result<crate::updates_ui::Delivered, String>,
+        /// The typed failure carries the retry/failover classification so the
+        /// UI never guesses it from the message text.
+        result: Result<crate::updates_ui::Delivered, crate::failure::Failure>,
     },
     UpdateProgress(usize, usize),
     UpdateDone(Result<update::CheckResult, String>),
     /// A launched installer finished; refresh the installed inventory.
     InstallDone,
+    /// Result of validating and launching an installer on a worker thread.
+    /// `handle` is the process handle carried as an integer because `HANDLE`
+    /// is not `Send`. `validation_failed` marks a bad package file, which
+    /// turns the task into `Failed` instead of merely failing to launch.
+    InstallStarted {
+        id: u64,
+        name: String,
+        handle: Option<usize>,
+        error: Option<String>,
+        validation_failed: bool,
+    },
     /// Result of checking GitHub for a newer AllStore build.
     SelfUpdate(Result<Option<crate::selfupdate::Release>, String>),
     /// Uninstall-key snapshot from the background thread (no UI-thread I/O).
@@ -834,7 +855,7 @@ impl ScrollCurve {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Browse,
     Detail,
@@ -842,6 +863,18 @@ pub enum Mode {
     Downloads,
     Library,
     Settings,
+}
+
+/// Whether a `WM_APP_LIST` reply with `reply_epoch` may replace what the
+/// user is looking at.
+///
+/// Category and search requests are started on worker threads while the user
+/// keeps clicking. A reply is only valid while its epoch is still the current
+/// one *and* the browse list is still the page on screen: switching to 推荐,
+/// opening a detail or a utility page retires the request, so a slow class
+/// answer can no longer paint 聊天社交 over the page the user switched to.
+fn list_reply_applies(current_epoch: u64, reply_epoch: u64, mode: Mode) -> bool {
+    current_epoch == reply_epoch && mode == Mode::Browse
 }
 
 /// The two free-text inputs on the settings page. Editing is routed here so
@@ -1110,6 +1143,10 @@ pub struct AppState {
     /// One-line status for the "关于" card.
     pub self_update_note: String,
     pub checking_update: bool,
+    /// Cached diagnostics panel text: storage footprint line and one line per
+    /// source. Refreshed when the settings page opens and after cache actions.
+    pub(crate) diag_storage: String,
+    pub(crate) diag_sources: Vec<String>,
     /// Last connectivity sample. Drives the "network back" nudge and keeps the
     /// stale-catalog watchdog from retrying into a dead link.
     pub(crate) online: bool,
@@ -1334,6 +1371,8 @@ impl AppState {
             self_update: None,
             self_update_note: String::new(),
             checking_update: false,
+            diag_storage: String::new(),
+            diag_sources: Vec::new(),
             online: crate::net::online(),
             last_net_probe: Instant::now(),
             store_watch: None,
@@ -1470,18 +1509,23 @@ impl AppState {
         if kw.is_empty() {
             if self.search_preview {
                 self.search_preview = false;
+                // Leaving the preview retires any search request still in
+                // flight so its rows cannot replace the restored page.
+                self.next_epoch();
                 if !self.home.is_empty() {
                     self.set_apps(self.home.clone(), "推荐应用");
                 }
             }
             return;
         }
+        // Typing again supersedes a remote search already on its way.
+        self.next_epoch();
         let pool: &[App] = if self.home.is_empty() {
             &self.catalog_all
         } else {
             &self.home
         };
-        let hits = crate::source::search_local(pool, &kw);
+        let hits = crate::source::search_pool(pool, &kw);
         let n = hits.len();
         self.search_preview = true;
         self.apps = hits;
@@ -2921,6 +2965,12 @@ impl AppState {
         if idx >= self.nav.len() {
             return;
         }
+        // Retire every list request started for an earlier page. Without
+        // this, going 聊天社交 → 推荐 while the class request is still in
+        // flight leaves `list_epoch` untouched: the reply lands a second
+        // later with the old title and rows, and the page visibly flips to
+        // 聊天社交 although 推荐 is still the selected row.
+        let epoch = self.next_epoch();
         let item = self.nav[idx].clone();
         self.active_nav = idx;
         self.save_view();
@@ -2954,7 +3004,6 @@ impl AppState {
             })
             .cloned()
             .collect();
-        let epoch = self.next_epoch();
         // Before the token arrives a network category request can only fail.
         // Paint the local rows now and leave the online fill-in to `WM_APP_DATA`,
         // when the token lands — the click is never dropped or left spinning.
@@ -3062,6 +3111,7 @@ impl AppState {
     /// they leave `active_nav` alone: pressing Esc returns to the category the
     /// user was browsing instead of jumping back to the top.
     pub(crate) fn open_updates(&mut self) {
+        self.next_epoch();
         self.focus_search = false;
         self.leave_page();
         self.mode = Mode::Updates;
@@ -3071,6 +3121,7 @@ impl AppState {
     }
 
     pub(crate) fn open_downloads(&mut self) {
+        self.next_epoch();
         self.focus_search = false;
         self.leave_page();
         self.mode = Mode::Downloads;
@@ -3085,14 +3136,25 @@ impl AppState {
     }
 
     pub(crate) fn open_settings(&mut self) {
+        self.next_epoch();
         self.focus_search = false;
         self.leave_page();
         self.mode = Mode::Settings;
         self.set_scroll(0);
         self.field = None;
         self.bump_page();
+        self.refresh_diagnostics();
         self.status = "设置  ·  修改立即保存到本机".into();
         self.invalidate();
+    }
+
+    /// Re-read the diagnostics summary so opening settings — or clicking one
+    /// of its cache buttons — shows the current numbers instead of a stale
+    /// snapshot from the previous visit.
+    pub(crate) fn refresh_diagnostics(&mut self) {
+        let d = crate::db::diagnostics();
+        self.diag_storage = d.storage;
+        self.diag_sources = d.sources;
     }
 
     pub(crate) fn do_search(&mut self) {
@@ -3124,7 +3186,7 @@ impl AppState {
                         a.source = Some(crate::source::LENOVO.into());
                     }
                 }
-                for a in crate::source::search_local(&local, &kw) {
+                for a in crate::source::search_pool(&local, &kw) {
                     if !remote.iter().any(|x| x.id == a.id) {
                         remote.push(a);
                     }
@@ -3141,6 +3203,10 @@ impl AppState {
         }
         self.detail_epoch += 1;
         let epoch = self.detail_epoch;
+        // A class or search reply landing while the detail page is open
+        // must not flip `mode` back to Browse and close the page under the
+        // user. The detail keeps its own epoch; the list request is retired.
+        self.next_epoch();
         self.leave_page();
         self.mode = Mode::Detail;
         self.detail_index = idx;
@@ -4543,7 +4609,7 @@ impl AppState {
                 // saying "安全下载" here would promise a step that never comes.
                 // A packaged Store app is installed by the Store client itself.
                 let caption = if self.card_portable(i) {
-                    "便携包  ·  保存到 Downloads"
+                    "便携包  ·  保存到下载目录"
                 } else if self.apps.get(i).is_some_and(|a| a.is_store_row()) {
                     "微软商店  ·  由商店安装"
                 } else {
@@ -4741,6 +4807,29 @@ impl AppState {
             false,
             p.sub,
         );
+        // Trust badge: what was actually proven about this package. After a
+        // download the recorded outcome wins (a signature check is stronger
+        // than a catalog digest); before that it reflects the row metadata.
+        let trust = self
+            .task_for(&a.name)
+            .filter(|t| t.state == DlState::Done)
+            .and_then(|t| t.verified)
+            .unwrap_or_else(|| crate::trust::of_app(&a));
+        let badge_label = trust.label();
+        let bw = (self.gfx.measure_width(badge_label, 11, true) + 20.0).min(right - tx);
+        let br = gfx::rect(tx, hero.top + 148.0, tx + bw, hero.top + 174.0);
+        let (tbg, tfg) = match trust {
+            crate::trust::Trust::Link => (p.subtle, p.sub),
+            _ => (p.accent_soft, p.accent),
+        };
+        self.gfx.round(br, 9.0, tbg);
+        self.gfx.text(
+            badge_label,
+            gfx::rect(br.left + 10.0, br.top, br.right - 6.0, br.bottom),
+            11,
+            true,
+            tfg,
+        );
 
         let hint = Self::detail_progress_text_rect(w);
         if let Some((state, _frac, pct)) = &task {
@@ -4805,7 +4894,7 @@ impl AppState {
             );
         } else {
             self.gfx
-                .text("获取后保存到 Downloads", hint, 11, false, p.sub);
+                .text("获取后保存到下载目录", hint, 11, false, p.sub);
         }
         let label = match task.as_ref().map(|t| t.0) {
             Some(DlState::Downloading | DlState::Queued) => "暂停",
@@ -5724,9 +5813,12 @@ impl AppState {
                             self.search_select_all = false;
                             if self.search_preview {
                                 self.search_preview = false;
-                                if !self.home.is_empty() {
-                                    self.set_apps(self.home.clone(), "推荐应用");
-                                }
+                                // Return to the page the search was typed
+                                // over (推荐, or the active category) through
+                                // the sidebar's own path: rows, title and
+                                // highlight stay in agreement, and the epoch
+                                // bump retires any in-flight search reply.
+                                self.select_nav(self.active_nav);
                             }
                             self.blur_search();
                             self.invalidate();
@@ -5835,6 +5927,7 @@ impl AppState {
             | WM_APP_UPDATE_PROGRESS
             | WM_APP_UPDATE_DONE
             | WM_APP_INSTALL_DONE
+            | WM_APP_INSTALL_STARTED
             | WM_APP_SELFUPDATE
             | WM_APP_LOCAL_SCAN => {
                 self.on_payload(msg, lparam);
@@ -5979,7 +6072,7 @@ impl AppState {
                 self.on_fallback(id, url);
             }
             (WM_APP_LIST, Payload::List(Ok((apps, title)), epoch)) => {
-                if epoch == self.list_epoch {
+                if list_reply_applies(self.list_epoch, epoch, self.mode) {
                     self.load_error = None;
                     // The same page is already on screen when the local rows
                     // were painted first: keep the offset the user scrolled to
@@ -5992,10 +6085,15 @@ impl AppState {
                         let max = self.max_scroll();
                         self.set_scroll(saved.min(max));
                     }
+                } else {
+                    net::log(&format!(
+                        "LIST stale reply title={:?} epoch={} current={} mode={:?} dropped",
+                        title, epoch, self.list_epoch, self.mode
+                    ));
                 }
             }
             (WM_APP_LIST, Payload::List(Err(e), epoch)) => {
-                if epoch == self.list_epoch {
+                if list_reply_applies(self.list_epoch, epoch, self.mode) {
                     self.loading = false;
                     // Never leave the previous search's rows on screen: a
                     // failed query showing results reads as "search worked".
@@ -6004,6 +6102,11 @@ impl AppState {
                     self.load_error = Some(e.clone());
                     self.status = format!("加载失败：{}", e);
                     self.invalidate();
+                } else {
+                    net::log(&format!(
+                        "LIST stale error epoch={} current={} mode={:?} dropped: {}",
+                        epoch, self.list_epoch, self.mode, e
+                    ));
                 }
             }
             (WM_APP_ICON, Payload::IconBatch(items)) => {
@@ -6116,6 +6219,16 @@ impl AppState {
             }
             (WM_APP_UPDATE_DONE, Payload::UpdateDone(r)) => self.on_update_done(r),
             (WM_APP_INSTALL_DONE, Payload::InstallDone) => self.on_install_done(),
+            (
+                WM_APP_INSTALL_STARTED,
+                Payload::InstallStarted {
+                    id,
+                    name,
+                    handle,
+                    error,
+                    validation_failed,
+                },
+            ) => self.on_install_started(id, name, handle, error, validation_failed),
             (WM_APP_SELFUPDATE, Payload::SelfUpdate(r)) => self.on_self_update(r),
             (WM_APP_LOCAL_SCAN, Payload::LocalScan(snap)) => {
                 LOCAL_SCAN_BUSY.store(false, Ordering::Release);
@@ -6401,7 +6514,8 @@ pub fn start_load(hwnd_usize: usize) {
                     );
                 }
             } else {
-                let result = (|| -> Result<(String, Vec<ClassGroup>, Vec<App>), String> {
+                type Loaded = (String, Vec<ClassGroup>, Vec<App>, Vec<App>);
+                let result = (|| -> Result<Loaded, String> {
                     let classes = net::classes(&token)?;
                     // One merged list from every enabled source; the sidebar
                     // still navigates Lenovo categories, the landing page shows
@@ -6441,11 +6555,24 @@ pub fn start_load(hwnd_usize: usize) {
                     // snapshot instead of a spinner. Worker-thread I/O keeps
                     // the UI thread free.
                     catcache::save(&classes, &merged.apps);
-                    let mut repair_apps = merged.apps.clone();
-                    let repair_classes = classes.clone();
-                    let repair_token = token.clone();
-                    let h = hwnd_usize;
-                    std::thread::spawn(move || {
+                    Ok((token, classes, merged.apps.clone(), merged.apps))
+                })();
+                // Post the catalog first, then queue link repair behind it:
+                // the scheduler may not start probing before the first paint
+                // has received the rows it is meant to correct.
+                let repair = match &result {
+                    Ok((token, classes, _, apps)) => {
+                        Some((token.clone(), classes.clone(), apps.clone()))
+                    }
+                    Err(_) => None,
+                };
+                post(
+                    hwnd_usize,
+                    WM_APP_DATA,
+                    Payload::Data(result.map(|(t, c, a, _)| (t, c, a)), epoch),
+                );
+                if let Some((repair_token, repair_classes, mut repair_apps)) = repair {
+                    crate::scheduler::submit(crate::scheduler::priority::REPAIR, move || {
                         let mut quiet = |_: &str| {};
                         let _ = crate::source::repair_links(
                             &repair_token,
@@ -6453,11 +6580,13 @@ pub fn start_load(hwnd_usize: usize) {
                             &mut quiet,
                         );
                         catcache::save(&repair_classes, &repair_apps);
-                        post(h, WM_APP_REPAIR, Payload::Repair(repair_apps, epoch));
+                        post(
+                            hwnd_usize,
+                            WM_APP_REPAIR,
+                            Payload::Repair(repair_apps, epoch),
+                        );
                     });
-                    Ok((token, classes, merged.apps))
-                })();
-                post(hwnd_usize, WM_APP_DATA, Payload::Data(result, epoch));
+                }
             }
         }
         // The Store shelf runs on its own clock: ~45 requests that each take
@@ -6471,18 +6600,21 @@ pub fn start_load(hwnd_usize: usize) {
             // Background shelves report progress to the log only: painting
             // "正在补充… x/y" over the status bar made a responsive storefront
             // look stuck while the user was already browsing cached rows.
-            let mut tick = |done: usize, total: usize| {
-                crate::net::log(&format!("STORE shelf {}/{}", done, total));
-            };
-            if let Ok(rows) = crate::store::catalog(&mut tick)
-                && !rows.is_empty()
-            {
-                post(
-                    hwnd_usize,
-                    WM_APP_SHELF,
-                    Payload::Shelf(crate::store::NAME.to_string(), rows),
-                );
-            }
+            let h = hwnd_usize;
+            crate::scheduler::submit(crate::scheduler::priority::STORE, move || {
+                let mut tick = |done: usize, total: usize| {
+                    crate::net::log(&format!("STORE shelf {}/{}", done, total));
+                };
+                if let Ok(rows) = crate::store::catalog(&mut tick)
+                    && !rows.is_empty()
+                {
+                    post(
+                        h,
+                        WM_APP_SHELF,
+                        Payload::Shelf(crate::store::NAME.to_string(), rows),
+                    );
+                }
+            });
         }
         // Chocolatey is verified rather than trusted: a package name only
         // becomes a row once its manifest yields a real installer, and that
@@ -6494,7 +6626,7 @@ pub fn start_load(hwnd_usize: usize) {
             .any(|d| d == crate::choco::NAME);
         if choco_on && !crate::choco::is_complete() {
             let h = hwnd_usize;
-            std::thread::spawn(move || {
+            crate::scheduler::submit(crate::scheduler::priority::CHOCO, move || {
                 let mut tick = |done: usize, total: usize| {
                     if done == total || done.is_multiple_of(8) {
                         crate::net::log(&format!("CHOCO shelf {}/{}", done, total));
@@ -6535,7 +6667,7 @@ pub fn start_load(hwnd_usize: usize) {
             .any(|d| d == crate::scoop::NAME);
         if scoop_on && !crate::scoop::is_fresh() {
             let h = hwnd_usize;
-            std::thread::spawn(move || {
+            crate::scheduler::submit(crate::scheduler::priority::SCOOP, move || {
                 let mut tick = |done: usize, total: usize| {
                     if done == total || done.is_multiple_of(256) {
                         crate::net::log(&format!("SCOOP shelf {}/{}", done, total));
@@ -7108,6 +7240,25 @@ mod tests {
                 "w={w}: caption too narrow"
             );
             assert!(r.bottom < DETAIL_HERO_BOTTOM);
+        }
+    }
+
+    #[test]
+    fn stale_list_replies_never_replace_the_current_page() {
+        // A category fill-in requested for the page on screen is applied.
+        assert!(list_reply_applies(7, 7, Mode::Browse));
+        // Switching pages bumps the epoch, so the older reply is stale.
+        assert!(!list_reply_applies(8, 7, Mode::Browse));
+        // A reply landing while another page owns the window must not take
+        // the mode back to Browse (that would dismiss detail/settings).
+        for mode in [
+            Mode::Detail,
+            Mode::Updates,
+            Mode::Downloads,
+            Mode::Library,
+            Mode::Settings,
+        ] {
+            assert!(!list_reply_applies(7, 7, mode));
         }
     }
 

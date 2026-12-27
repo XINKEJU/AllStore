@@ -46,6 +46,9 @@ pub struct TaskSnapshot {
     /// does not disappear on restart and make the file look verified.
     #[serde(default)]
     pub note: Option<String>,
+    /// Trust level proven when the file landed (signature / digest / link).
+    #[serde(default)]
+    pub verified: Option<crate::trust::Trust>,
 }
 
 /// A stable, textual form of `DlState` so a future state addition cannot make
@@ -84,6 +87,33 @@ impl From<SavedState> for DlState {
             SavedState::Canceled => DlState::Canceled,
         }
     }
+}
+
+/// Root of everything the app stores under `%LOCALAPPDATA%\AllStore`.
+pub fn app_dir() -> Option<PathBuf> {
+    let base = std::env::var("LOCALAPPDATA").ok()?;
+    Some(PathBuf::from(base).join("AllStore"))
+}
+
+/// Binary assets live under `files\`, apart from the databases next to them:
+/// wiping `cache.db` must never touch downloaded installers.
+pub fn files_dir() -> Option<PathBuf> {
+    Some(app_dir()?.join("files"))
+}
+
+/// Icon cache under `files\icons`; safe to delete and rebuild at any time.
+pub fn icons_dir() -> Option<PathBuf> {
+    let p = files_dir()?.join("icons");
+    let _ = std::fs::create_dir_all(&p);
+    Some(p)
+}
+
+/// Default download folder under `files\downloads`; completed packages and
+/// their `.part` staging files share it so the final rename stays local.
+pub fn downloads_dir() -> Option<PathBuf> {
+    let p = files_dir()?.join("downloads");
+    let _ = std::fs::create_dir_all(&p);
+    Some(p)
 }
 
 fn path() -> Option<PathBuf> {
@@ -232,6 +262,7 @@ mod tests {
             portable: false,
             publisher: None,
             note: None,
+            verified: Some(crate::trust::Trust::Hash),
         }];
         let s = serde_json::to_string(&v).unwrap();
         let back: Vec<TaskSnapshot> = serde_json::from_str(&s).unwrap();

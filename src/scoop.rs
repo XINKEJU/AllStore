@@ -295,17 +295,26 @@ fn now() -> u64 {
 }
 
 fn load_cache() -> Option<(u64, Vec<App>)> {
+    if crate::db::ready()
+        && let Some((ts, payload)) = crate::db::shelf_load(NAME)
+        && let Ok(shelf) = serde_json::from_value::<Shelf>(payload)
+    {
+        return Some((shelf.saved_at.max(ts), shelf.apps));
+    }
     let path = cache_path()?;
     let shelf: Shelf = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     Some((shelf.saved_at, shelf.apps))
 }
 
 fn save_cache(apps: &[App]) {
-    let Some(path) = cache_path() else { return };
     let shelf = Shelf {
         saved_at: now(),
         apps: apps.to_vec(),
     };
+    if let Ok(v) = serde_json::to_value(&shelf) {
+        crate::db::shelf_save(NAME, &v);
+    }
+    let Some(path) = cache_path() else { return };
     if let Ok(json) = serde_json::to_string(&shelf) {
         crate::persist::atomic_write(&path, &json);
     }

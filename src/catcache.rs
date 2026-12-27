@@ -37,7 +37,21 @@ fn path() -> Option<PathBuf> {
 }
 
 /// A cache with zero apps is worse than none: it would paint an empty store.
+/// SQLite is the primary index; `catalog.json` remains a rollback copy.
 pub fn load() -> Option<CatalogCache> {
+    if crate::db::ready() {
+        let apps = crate::db::apps_all();
+        if !apps.is_empty() {
+            let saved_at = crate::db::catalog_saved_at();
+            if saved_at > 0 {
+                return Some(CatalogCache {
+                    saved_at,
+                    classes: crate::db::classes_all(),
+                    apps,
+                });
+            }
+        }
+    }
     let p = path()?;
     let c: CatalogCache = std::fs::read_to_string(p)
         .ok()
@@ -54,12 +68,34 @@ fn is_partial_save(apps_len: usize, previous_len: usize) -> bool {
 }
 
 pub fn save(classes: &[ClassGroup], apps: &[App]) {
+    let ts = now();
+    if crate::db::ready() {
+        // Per-source rows are committed transactionally by `source::catalog`.
+        // Seed them here only when a caller saved without going through it.
+        if crate::db::apps_all().is_empty() && !apps.is_empty() {
+            let mut groups: std::collections::HashMap<String, Vec<App>> =
+                std::collections::HashMap::new();
+            for a in apps {
+                groups
+                    .entry(a.origin().to_string())
+                    .or_default()
+                    .push(a.clone());
+            }
+            for (name, rows) in groups {
+                crate::db::commit_source_apps(&name, &rows, None, None, false);
+            }
+        }
+        crate::db::save_classes(classes);
+        crate::db::save_catalog_order(apps);
+        crate::db::set_catalog_saved_at(ts);
+    }
+    // JSON stays as a one-time import / rollback copy during stages 1-2.
     let previous = load();
     if let Some(old) = &previous
         && is_partial_save(apps.len(), old.apps.len())
     {
         crate::net::log(&format!(
-            "CATALOG save skipped: partial apps={} baseline={}",
+            "CATALOG json copy skipped: partial apps={} baseline={}",
             apps.len(),
             old.apps.len()
         ));
@@ -70,7 +106,7 @@ pub fn save(classes: &[ClassGroup], apps: &[App]) {
         let _ = std::fs::create_dir_all(dir);
     }
     let c = CatalogCache {
-        saved_at: now(),
+        saved_at: ts,
         classes: classes.to_vec(),
         apps: apps.to_vec(),
     };

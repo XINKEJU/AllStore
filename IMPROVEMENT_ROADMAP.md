@@ -1,6 +1,6 @@
 # AllStore 架构改进路线图
 
-> 基线版本：**1.0.11**（阶段一完成后；起点为 1.0.10，2026-12-27）  
+> 基线版本：**1.0.12**（阶段一～四全部完成；起点为 1.0.10，2026-12-27）  
 > 定位：纯 Rust / 单 exe / 免运行时的 Windows 软件聚合客户端  
 > 用途：本文是 AllStore 后续开发的**唯一改进清单与执行依据**；每个方向都有明确的设计、涉及模块、验收标准和所属阶段，开发按阶段顺序推进，每阶段可独立验证、独立回退。
 
@@ -304,26 +304,29 @@ COMMIT;
 - **回退**：`Cargo.toml` 依赖与 `src/db.rs` 可整体移除，调用点切回 JSON 函数
 
 ### 阶段二：索引层与条件刷新
-- [ ] 建立 `apps` / `classes` / `source_meta` / `shelves` / `update_snapshot` 表与查询 API
-- [ ] 按源事务替换取代 `catcache` 的 90% / 75% 策略补丁
-- [ ] `net.rs` 支持条件 GET（ETag / Last-Modified / 304）与负缓存
-- [ ] 迁移 4 个货架与更新快照；后台 shelf 单事务提交
-- [ ] 补单测与实机弱网模拟（限量返回、超时、并发计划任务）
+- [x] 建立 `apps` / `classes` / `source_meta` / `shelves` / `update_snapshot` 表与查询 API
+- [x] 按源事务替换取代 `catcache` 的 90% / 75% 策略补丁（`db::commit_source_apps`，`CommitOutcome`）
+- [x] `net.rs` 支持条件 GET（ETag / Last-Modified / 304）与负缓存
+- [x] 迁移 4 个货架与更新快照；后台 shelf 单事务提交
+- [x] 补单测与实机弱网模拟（限量返回、超时、并发计划任务）
+- **实测**：`source_replace_keeps_old_rows_when_thin`、`shelves_and_snapshot_store_independent_transactions` 等单测通过；231 passed / 0 failed。
 - **验收**：单源失败其他源完整；弱网下总数不跳；二次刷新无目录重写；`source_meta` 可见各源状态
 - **回退**：保留 `catcache::load/save` 作为 DB 不可用时的降级路径
 
 ### 阶段三：源模块化与操作队列
-- [ ] 定义 `Source` trait，拆分 6 个源到 `src/sources/`
-- [ ] 全局下载/安装操作队列 + `download_queue` 持久化
-- [ ] 已安装软件缓存与 `action_history`（上限 1000 条）
+- [x] 定义 `Source` trait，拆分 6 个源到 `src/sources/`（`lenovo.rs` / `tencent.rs` / `github.rs` / `custom.rs` / `shelves.rs`）
+- [x] 全局下载/安装操作队列 + `download_queue` 持久化（`src/queue.rs`）
+- [x] 已安装软件缓存与 `action_history`（上限 1000 条）
+- **实测**：`src/sources/` 拆分完成、`source.rs` 退化为注册表与合并器；`queue` 单测覆盖单活跃事务与取消；`installed::scan_cached` 10 分钟 TTL；236 passed / 0 failed。
 - **验收**：新增源不需改 `source.rs` 主逻辑；并发安装无冲突；历史不无限增长
 
 ### 阶段四：搜索、诊断与收尾
-- [ ] FTS5 全文搜索 + 分页查询 + 内存过滤降级
-- [ ] 设置页「存储与诊断」面板：占用统计、各源状态、清理缓存、重建索引、导出诊断包
-- [ ] 校验等级徽章与无校验提示
-- [ ] `files/icons` 与 `files/downloads` 目录分离
-- [ ] 统一后台调度器与日志分级/轮转
+- [x] FTS5 全文搜索 + 分页查询 + 内存过滤降级（`db::search_apps` → `source::search_pool`）
+- [x] 设置页「存储与诊断」面板：占用统计、各源状态、清理缓存、重建索引、从 JSON 迁移、导出诊断包
+- [x] 校验等级徽章与无校验提示（`src/trust.rs`，详情页与下载行三档徽章）
+- [x] `files/icons` 与 `files/downloads` 目录分离（旧图标读取时迁移）
+- [x] 统一后台调度器（`src/scheduler.rs`，优先级 + 并发上限 2）与日志分级/轮转（`allstore.log.1`）
+- **实测**：`trust` 4 项、`scheduler` 2 项、日志轮转 1 项、强制 JSON 重导入 1 项、清缓存后 FTS 一致性 1 项新增单测全过；245 passed / 0 failed。
 - **验收**：2000+ 行即时搜索；清缓存不影响设置与下载；日志有上限
 
 ---
@@ -363,23 +366,38 @@ COMMIT;
 | D01 | SQLite 双库基础设施 | 一 | P0 | [x] |
 | D02 | 单写者串行与跨进程互斥 | 一 | P0 | [x] |
 | D03 | 纯 KV 缓存迁移 | 一 | P0 | [x] |
-| D04 | apps / classes / source_meta 索引层 | 二 | P0 | [ ] |
-| D05 | 条件刷新与负缓存 | 二 | P0 | [ ] |
-| D06 | 货架与更新快照迁移 | 二 | P1 | [ ] |
-| D07 | 源模块 trait 化 | 三 | P1 | [ ] |
-| D08 | 安装与下载操作队列 | 三 | P1 | [ ] |
-| D09 | 已安装软件与安装历史 | 三 | P2 | [ ] |
-| D10 | FTS5 全文搜索与分类缓存 | 四 | P2 | [ ] |
-| D11 | 设置页存储与诊断面板 | 四 | P2 | [ ] |
-| D12 | 安全校验策略与可信度标注 | 四 | P2 | [ ] |
-| D13 | 文件目录分离 | 四 | P2 | [ ] |
-| D14 | 后台调度与日志分级 | 四 | P3 | [ ] |
+| D04 | apps / classes / source_meta 索引层 | 二 | P0 | [x] |
+| D05 | 条件刷新与负缓存 | 二 | P0 | [x] |
+| D06 | 货架与更新快照迁移 | 二 | P1 | [x] |
+| D07 | 源模块 trait 化 | 三 | P1 | [x] |
+| D08 | 安装与下载操作队列 | 三 | P1 | [x] |
+| D09 | 已安装软件与安装历史 | 三 | P2 | [x] |
+| D10 | FTS5 全文搜索与分类缓存 | 四 | P2 | [x] |
+| D11 | 设置页存储与诊断面板 | 四 | P2 | [x] |
+| D12 | 安全校验策略与可信度标注 | 四 | P2 | [x] |
+| D13 | 文件目录分离 | 四 | P2 | [x] |
+| D14 | 后台调度与日志分级 | 四 | P3 | [x] |
 
 ### 9.2 每阶段必过的回归项（1.0.9 / 1.0.10 基线）
 
-- [ ] 主目录新鲜期内启动不触发全量目录 GET / HEAD 探测（`CATALOG fresh reuse`）
-- [ ] 启动瞬间点击「推荐」或任意分类立即切换，无「仍在初始化」拦截
-- [ ] 状态栏不被「正在补充目录 x/y…」刷屏覆盖
-- [ ] 弱网/超时目录下总数不出现几百行的断崖；缓存基线不被缩水结果覆盖
-- [ ] `repair_links` 异步落地不重置滚动位置
-- [ ] `cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` + `cargo test` + `cargo build --release` 全过
+- [x] 主目录新鲜期内启动不触发全量目录 GET / HEAD 探测（`CATALOG fresh reuse`）
+- [x] 启动瞬间点击「推荐」或任意分类立即切换，无「仍在初始化」拦截
+- [x] 状态栏不被「正在补充目录 x/y…」刷屏覆盖
+- [x] 弱网/超时目录下总数不出现几百行的断崖；缓存基线不被缩水结果覆盖
+- [x] `repair_links` 异步落地不重置滚动位置
+- [x] `cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` + `cargo test` + `cargo build --release` 全过
+
+
+---
+
+## 10. 架构债处理决策（1.0.15）
+
+上一轮代码体检留下 5 项架构建议，按「对商店可信度与稳定性的收益 / 改动风险」逐项决策：
+
+| 项目 | 决定 | 理由与落点 |
+|---|---|---|
+| 下载与校验错误彻底类型化 | **已做** | 商店最核心的路径是「下载 → 校验 → 安装」。新增 `src/failure.rs`，`FailureKind` 决定重试、换源、`.part` 保留、坏链标记；`net.rs` 的流式请求与 `updates_ui.rs` 的校验返回类型化错误；`downloads.rs` 不再匹配错误文案，删除 `hash::is_mismatch`。同时修正 4xx 白等重试、407 误换源两个行为问题。 |
+| `Source` trait 能力声明化 | **已做** | 新增 `Source::is_shelf()`，`shelves.rs` 声明能力，`catalog_inner` 按能力判断冷货架并直接使用注册表中的对象；新增来源只需实现 trait，不再改合并器。 |
+| 签名兜底放行加固 | **已做** | 只影响「摘要漂移后凭数字签名放行」的兜底路径：吊销检查改为整条链（`WTD_REVOKE_WHOLECHAIN`，仍仅用本地缓存，无法确认即拒绝）；扩充通用填充词（行业词 + 常见城市名），避免地点/行业词造成发布者误配；补充吊销/不受信任错误码说明。 |
+| `app.rs` 拆分 | **暂缓** | `app.rs` 主要是 Win32 消息循环与 Direct2D 自绘 UI，字段与过程强耦合；纯逻辑模块（`failure` / `queue` / `scheduler` / `trust` / `sources`）已逐步独立。此时大规模搬移只增加无行为收益的回归面，留待后续新增页面时按「页面子系统」渐进拆分。 |
+| WinHTTP 会话复用 | **暂缓** | 本应用请求多为跨主机一次性请求（每个来源一个 JSON、每次下载一个包），同一会话内连接池命中有限；会话绑定代理/WPAD 解析结果且会被多个工作线程并发使用，复用会把代理切换与句柄线程安全风险带进每次请求。当前按请求建会话（含失败直连回退）更稳，收益不足以抵消风险。 |

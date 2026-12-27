@@ -13,8 +13,11 @@
 //!
 //! The check runs offline (`WTD_CACHE_ONLY_URL_RETRIEVAL`): the chain is still
 //! verified all the way to a trusted root and the digest inside the signature
-//! is still compared with the file, but a revoked-certificate lookup will not
-//! stall a download that has already finished.
+//! is still compared with the file, without letting a stalled CRL/OCSP fetch
+//! freeze a finished download. Revocation is checked for the whole chain, but
+//! only from locally cached lists: if revocation status cannot be confirmed
+//! the signature is rejected (fail closed), which for a fallback that only
+//! runs after a digest drift is the safe default.
 
 use std::path::Path;
 
@@ -22,7 +25,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
 use windows::Win32::Security::WinTrust::{
     WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
-    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE,
     WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvCertFromChain,
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
@@ -47,9 +50,10 @@ const SUFFIXES: [&str; 13] = [
     "ag",
 ];
 
-/// Words that appear in half the world's company names. An overlap on one of
-/// these alone proves nothing, so it never counts as a match.
-const GENERIC: [&str; 20] = [
+/// Filler words (legal/corporate suffixes and generic industry or location
+/// terms) that appear in half the world's certificate subjects. An overlap on
+/// one of these alone proves nothing, so it never counts as a match.
+const GENERIC: [&str; 30] = [
     "software",
     "technologies",
     "technology",
@@ -70,6 +74,16 @@ const GENERIC: [&str; 20] = [
     "solutions",
     "global",
     "services",
+    "cloud",
+    "mobile",
+    "online",
+    "tech",
+    "china",
+    "beijing",
+    "shenzhen",
+    "shanghai",
+    "guangzhou",
+    "hangzhou",
 ];
 
 /// Who signed the file, if Windows trusts the signature.
@@ -87,7 +101,7 @@ pub fn signer(path: &Path) -> Result<String, String> {
     let mut data = WINTRUST_DATA {
         cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
         dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_NONE,
+        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
         dwUnionChoice: WTD_CHOICE_FILE,
         Anonymous: WINTRUST_DATA_0 { pFile: &mut info },
         dwStateAction: WTD_STATEACTION_VERIFY,
@@ -167,6 +181,8 @@ fn explain(status: i32) -> String {
         0x800B_0110 => "签名无效（证书已被替换或篡改）",
         0x800B_0109 => "签名证书的根不受信任",
         0x800B_0101 => "签名证书已过期",
+        0x800B_010C | 0x8009_2012 => "无法确认签名证书的吊销状态",
+        0x800B_0111 => "签名证书被明确设为不受信任",
         0x8009_6010 => "签名与文件内容不符（文件已被修改）",
         _ => "签名无法通过 Windows 的校验",
     };
@@ -221,6 +237,20 @@ mod tests {
     fn generic_words_alone_never_vouch_for_another_publisher() {
         assert!(!names_overlap("Acme Software Inc", "Other Software Ltd"));
         assert!(!names_overlap("Some Media Group", "Big Media Group"));
+        // Location and industry filler must not turn two unrelated companies
+        // into a match ("Shenzhen X Technology" vs "Shenzhen Y Technology").
+        assert!(!names_overlap(
+            "Shenzhen Cloud Technology Ltd",
+            "Shenzhen Cloud Tech"
+        ));
+        assert!(!names_overlap(
+            "Shenzhen Alpha Technology Ltd",
+            "Shenzhen Beta Technology Ltd"
+        ));
+        assert!(names_overlap(
+            "Shenzhen Tencent Computer Systems Company Limited",
+            "Tencent Cloud"
+        ));
     }
 
     #[test]

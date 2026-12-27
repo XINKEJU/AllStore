@@ -6,10 +6,11 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use windows::Win32::System::Registry::*;
 use windows::core::HSTRING;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Installed {
     pub name: String,
     pub version: String,
@@ -182,7 +183,43 @@ pub fn scan() -> Vec<Installed> {
         scan_root(HKEY_LOCAL_MACHINE, p, &mut raw);
     }
     scan_root(HKEY_CURRENT_USER, HKCU_PATH, &mut raw);
-    dedupe(raw)
+    let rows = dedupe(raw);
+    store_cache(&rows);
+    rows
+}
+
+/// Registry scan results cached in `state.db` for ten minutes so a second
+/// start — or an update check right after launch — is instant. Installing or
+/// uninstalling an app invalidates the cache via [`invalidate_cache`].
+const CACHE_TTL: u64 = 10 * 60;
+const CACHE_KEY: &str = "installed_snapshot";
+
+fn store_cache(rows: &[Installed]) {
+    if !crate::db::ready() {
+        return;
+    }
+    let ts = crate::update::now();
+    if let Ok(json) = serde_json::to_string(&(ts, rows)) {
+        crate::db::set_state_kv(CACHE_KEY, &json);
+    }
+}
+
+pub fn scan_cached() -> Vec<Installed> {
+    if crate::db::ready()
+        && let Some(raw) = crate::db::state_kv(CACHE_KEY)
+        && let Ok((ts, rows)) = serde_json::from_str::<(u64, Vec<Installed>)>(&raw)
+        && crate::update::now().saturating_sub(ts) < CACHE_TTL
+        && !rows.is_empty()
+    {
+        return rows;
+    }
+    scan()
+}
+
+pub fn invalidate_cache() {
+    if crate::db::ready() {
+        crate::db::set_state_kv(CACHE_KEY, "{}");
+    }
 }
 
 /// Collapse the keys that describe the same product. HKLM, WOW6432Node and

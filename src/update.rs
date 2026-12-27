@@ -65,13 +65,19 @@ fn cache_path() -> Option<PathBuf> {
 }
 
 pub fn load_cache() -> Cache {
-    let Some(p) = cache_path() else {
-        return Cache::default();
+    let mut c = if crate::db::ready()
+        && let Some((_, payload)) = crate::db::snapshot_load()
+    {
+        serde_json::from_value::<Cache>(payload).unwrap_or_default()
+    } else {
+        let Some(p) = cache_path() else {
+            return Cache::default();
+        };
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Cache>(&s).ok())
+            .unwrap_or_default()
     };
-    let mut c: Cache = std::fs::read_to_string(p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Cache>(&s).ok())
-        .unwrap_or_default();
     if crate::db::ready() {
         let (ids, items) = crate::db::ignored_all();
         if !ids.is_empty() {
@@ -85,16 +91,19 @@ pub fn load_cache() -> Cache {
 }
 
 pub fn save_cache(cache: &Cache) {
+    // Ignored updates are user state: keep them in state.db so a cache rebuild
+    // or a stale updates.json can never resurrect an ignored update.
+    if crate::db::ready() {
+        let _ = crate::db::save_ignored(&cache.ignored, &cache.ignored_items);
+        if let Ok(v) = serde_json::to_value(cache) {
+            crate::db::snapshot_save(&v);
+        }
+    }
     let Some(p) = cache_path() else {
         return;
     };
     if let Ok(s) = serde_json::to_string_pretty(cache) {
         let _ = crate::persist::atomic_write(&p, &s);
-    }
-    // Ignored updates are user state: keep them in state.db so a cache rebuild
-    // or a stale updates.json can never resurrect an ignored update.
-    if crate::db::ready() {
-        let _ = crate::db::save_ignored(&cache.ignored, &cache.ignored_items);
     }
 }
 
@@ -149,7 +158,7 @@ pub fn check(
     progress: &mut (dyn FnMut(usize, usize) + Send),
 ) -> Result<CheckResult, String> {
     let catalog = catalog(token, progress)?;
-    let local = installed::scan();
+    let local = installed::scan_cached();
     Ok(CheckResult {
         items: match_updates(&catalog, &local),
         catalog,

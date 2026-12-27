@@ -18,9 +18,10 @@ use windows::core::{HSTRING, PCWSTR, w};
 use crate::app::{
     AppState, FocusHit, GAP, HIT_DL_CANCEL, HIT_DL_CLEAR, HIT_DL_INSTALL, HIT_DL_OPEN,
     HIT_DL_PAUSE, HIT_DL_REMOVE, HIT_DL_RETRY, NAV_W, PAD, Payload, STATUS_H, TOP_H,
-    WM_APP_DL_DONE, WM_APP_DL_PROGRESS, WM_APP_FALLBACK, WM_APP_INSTALL_DONE, draw_button, in_rect,
-    post,
+    WM_APP_DL_DONE, WM_APP_DL_PROGRESS, WM_APP_FALLBACK, WM_APP_INSTALL_DONE,
+    WM_APP_INSTALL_STARTED, draw_button, in_rect, post,
 };
+use crate::failure::{Failure, FailureKind};
 use crate::gfx::{self, Color, Gfx, Palette};
 use crate::net;
 use crate::updates_ui;
@@ -57,37 +58,17 @@ pub(crate) fn sanitize_error(msg: &str) -> String {
 /// Whether a failed transfer is worth re-resolving on another source: a static
 /// third-party link is worth exactly one retry, a per-request Lenovo link is
 /// not (its URL is generated fresh and would just fail again).
-pub(crate) fn link_retryable(already_failed_over: bool, url: &str, err: &str) -> bool {
-    if already_failed_over || url.contains("lenovomm.cn") || crate::hash::is_mismatch(err) {
+///
+/// Only a link/server failure ([`FailureKind::LinkDead`] or a transient one
+/// that already exhausted its retries) qualifies. Local failures (disk full,
+/// write errors, proxy auth), integrity failures (digest or signature) and a
+/// user cancellation are the same on every source, so switching would just
+/// repeat the failure.
+pub(crate) fn link_retryable(already_failed_over: bool, url: &str, kind: FailureKind) -> bool {
+    if already_failed_over || url.contains("lenovomm.cn") {
         return false;
     }
-    // A GitHub repository can stop publishing installers (or ship only a
-    // source tarball); other sources may still carry the software.
-    if url.starts_with("gh:") {
-        return true;
-    }
-    // Third-party links die in two ways: the CDN answers 4xx/5xx, or the host
-    // stops resolving / refuses the connection (Tencent's older objects are
-    // mostly the second kind). Local failures — disk full, paused, cancelled —
-    // carry none of these markers and must not trigger a source switch.
-    const LINK_DEAD: [&str; 13] = [
-        // Legacy snapshots restored from the log still carry the old wording.
-        "HTTP 4",
-        "HTTP 5",
-        // Current UI wording: the status code now lives only in the log.
-        "下载地址已失效",
-        "下载被拒绝",
-        "下载请求被拒绝",
-        "下载服务器暂时不可用",
-        "请求太频繁",
-        "下载失败",
-        "无法解析",
-        "无法连接",
-        "超时",
-        "连接被中断",
-        "下载地址格式无效",
-    ];
-    LINK_DEAD.iter().any(|m| err.contains(m))
+    matches!(kind, FailureKind::Transient | FailureKind::LinkDead)
 }
 
 /// Backoff that still honours Pause. A plain `sleep(4s)` kept the worker alive
@@ -193,6 +174,9 @@ pub struct DlTask {
     /// accepted on its signature instead. Rendered as a small "why" line so
     /// the row never looks as if the digest had matched.
     pub note: Option<String>,
+    /// What was proven about the file that landed: signature, digest, or
+    /// nothing beyond the link (see [`crate::trust`]).
+    pub verified: Option<crate::trust::Trust>,
     /// True from Pause until the old worker reports back. Resuming earlier
     /// would clear the shared cancel flag and let two workers write one file.
     pub stopping: bool,
@@ -500,8 +484,9 @@ fn shell_error(code: isize) -> String {
 impl AppState {
     /// Start the installer for a finished download. Only a `Done` task with a
     /// verified path can reach here, so we never launch a half-written `.part`.
-    /// The install itself runs in a separate process; a successful return means
-    /// it was *started*, and the normal UAC prompt may still be pending.
+    /// Validation, hashing and the launch itself run on a worker thread: the
+    /// UAC prompt can stay open for as long as the user likes without freezing
+    /// the window. The result arrives as `WM_APP_INSTALL_STARTED`.
     pub fn install_task(&mut self, id: u64) {
         // A portable package is finished the moment the file lands. Running it
         // would flash a console and print help, so the primary action becomes
@@ -515,93 +500,186 @@ impl AppState {
             self.status = match path {
                 Some(p) => {
                     open_folder(&p);
-                    format!("{} 是便携包，已保存到 Downloads", name)
+                    format!("{} 是便携包，已保存到下载目录", name)
                 }
                 None => format!("{} 的下载文件已丢失，请重新获取", name),
             };
             return;
         }
-        let Some(t) = self.downloads.iter_mut().find(|t| t.id == id) else {
+        let Some(t) = self.downloads.iter().find(|t| t.id == id) else {
             return;
         };
         if t.state != DlState::Done || t.installing {
             return;
         }
-        // Mark busy before launching: a second click while the UAC prompt is
-        // still pending must not open a second installer.
-        let (name, path, expected, publisher) = (
-            t.name.clone(),
-            t.path.clone(),
-            t.hash.clone(),
-            t.publisher.clone(),
-        );
-        let checked = path
-            .as_deref()
-            .ok_or_else(|| "安装包路径已丢失".to_string())
-            .and_then(updates_ui::validate_package_file)
-            .and_then(|_| {
-                if let Some(want) = expected.as_deref() {
-                    updates_ui::verify_hash(
-                        path.as_deref().unwrap(),
-                        want,
-                        &name,
-                        publisher.as_deref(),
-                    )?;
-                }
-                Ok(())
-            });
-        if let Err(e) = checked {
-            t.state = DlState::Failed;
-            t.error = Some(e.clone());
-            t.installing = false;
-            self.status = e;
+        let name = t.name.clone();
+        // Single-writer install queue: never launch two installers at once.
+        // A second click while the first installer is running queues the app
+        // once (persisted in state.db.download_queue) and does not duplicate.
+        if crate::queue::active_name().is_some() {
+            if !crate::queue::pending_contains(&name, "install") {
+                crate::queue::enqueue(&name, "install");
+            }
+            let waiting = crate::queue::pending_count();
+            self.status = format!("{} 已加入安装队列（{} 个等待中）", name, waiting);
             self.invalidate();
             return;
         }
-        t.installing = true;
-        let result = path
-            .as_deref()
-            .map(run_installer)
-            .unwrap_or_else(|| Err("安装包路径已丢失".into()));
-        self.status = match result {
-            Ok(process) => {
-                // Rescan only once the installer has exited: a scan now would
-                // still read the old version from the uninstall keys, and the
-                // user would keep seeing the same update listed.
-                let hwnd = self.hwnd_usize();
-                // `HANDLE` is a raw pointer and not `Send`, so carry it as an
-                // integer into the waiter thread.
-                let raw = process.map(|h| h.0 as usize);
-                std::thread::spawn(move || {
-                    match raw {
-                        Some(p) => unsafe {
-                            let handle = HANDLE(p as *mut std::ffi::c_void);
-                            WaitForSingleObject(handle, INFINITE);
-                            let _ = CloseHandle(handle);
-                        },
-                        // The shell used DDE and gave us no process to watch.
-                        // Give the installer time to finish, then rescan once.
-                        None => std::thread::sleep(std::time::Duration::from_secs(30)),
-                    }
-                    post(hwnd, WM_APP_INSTALL_DONE, Payload::InstallDone);
-                });
-                format!("已启动 {} 的安装程序  ·  安装完成后会自动刷新列表", name)
-            }
-            Err(e) => {
-                if let Some(t) = self.downloads.iter_mut().find(|t| t.id == id) {
-                    t.installing = false;
-                }
-                format!("无法启动 {} 的安装程序：{}", name, e)
-            }
+        // Nothing is running. Rows left over from a crashed session are stale
+        // (the per-task busy flag is not persisted and would never clear), so
+        // they must not sit in front of what was just clicked.
+        crate::queue::clear_pending();
+        crate::queue::enqueue(&name, "install");
+        let Some(op) = crate::queue::take_next() else {
+            self.invalidate();
+            return;
         };
+        self.launch_active_install(op);
+    }
+
+    /// Start the next waiting operation once the writer slot is free. Entries
+    /// whose task no longer exists (removed, or a different state) are dropped
+    /// instead of blocking the queue forever.
+    fn start_next_queued_install(&mut self) {
+        loop {
+            let Some(op) = crate::queue::next_pending() else {
+                return;
+            };
+            let exists = self
+                .downloads
+                .iter()
+                .any(|t| t.name == op.name && t.state == DlState::Done && !t.installing);
+            if !exists {
+                crate::queue::cancel(op.id);
+                continue;
+            }
+            let Some(active) = crate::queue::take_next() else {
+                return;
+            };
+            self.launch_active_install(active);
+            return;
+        }
+    }
+
+    /// Launch the installer for the active queue operation on a worker thread.
+    /// Everything that can block — file hashing, `ShellExecuteEx` waiting on
+    /// the UAC consent dialog — happens there, never on the UI thread.
+    fn launch_active_install(&mut self, op: crate::queue::Operation) {
+        let Some(t) = self
+            .downloads
+            .iter_mut()
+            .rev()
+            .find(|t| t.name == op.name && t.state == DlState::Done)
+        else {
+            // The task vanished between queueing and starting; release the slot
+            // so the rest of the queue keeps moving.
+            crate::queue::finish_active("cancelled", Some("任务已不存在"));
+            self.start_next_queued_install();
+            return;
+        };
+        t.installing = true;
+        let id = t.id;
+        let name = t.name.clone();
+        let path = t.path.clone();
+        let expected = t.hash.clone();
+        let publisher = t.publisher.clone();
+        self.status = format!("正在启动 {} 的安装程序…", name);
+        self.invalidate();
+        let hwnd = self.hwnd_usize();
+        std::thread::spawn(move || {
+            let checked = match path.as_deref() {
+                None => Err("安装包路径已丢失".to_string()),
+                Some(p) => updates_ui::validate_package_file(p).and_then(|_| {
+                    if let Some(want) = expected.as_deref() {
+                        updates_ui::verify_hash(p, want, &name, publisher.as_deref())
+                            .map(|_| ())
+                            .map_err(|e| e.message)?;
+                    }
+                    Ok(())
+                }),
+            };
+            let (handle, error, validation_failed) = match checked {
+                Err(e) => (None, Some(e), true),
+                Ok(()) => {
+                    let p = path.as_deref().unwrap_or_default();
+                    match crate::queue::with_writer(|| run_installer(p)) {
+                        Ok(h) => (h.map(|h| h.0 as usize), None, false),
+                        Err(e) => (None, Some(e), false),
+                    }
+                }
+            };
+            post(
+                hwnd,
+                WM_APP_INSTALL_STARTED,
+                Payload::InstallStarted {
+                    id,
+                    name,
+                    handle,
+                    error,
+                    validation_failed,
+                },
+            );
+        });
+    }
+
+    /// Worker result for an install launch. On failure the writer slot is
+    /// released here, so a bad package can never freeze every later install;
+    /// on success a waiter thread posts `InstallDone` when the installer exits.
+    pub(crate) fn on_install_started(
+        &mut self,
+        id: u64,
+        name: String,
+        handle: Option<usize>,
+        error: Option<String>,
+        validation_failed: bool,
+    ) {
+        if let Some(e) = error {
+            if let Some(t) = self.downloads.iter_mut().find(|t| t.id == id) {
+                t.installing = false;
+                if validation_failed {
+                    t.state = DlState::Failed;
+                    t.error = Some(e.clone());
+                }
+            }
+            crate::queue::finish_active("failed", Some(&e));
+            self.status = format!("无法启动 {} 的安装程序：{}", name, e);
+            self.start_next_queued_install();
+            self.invalidate();
+            return;
+        }
+        crate::installed::invalidate_cache();
+        // Rescan only once the installer has exited: a scan now would still
+        // read the old version from the uninstall keys, and the user would
+        // keep seeing the same update listed.
+        let hwnd = self.hwnd_usize();
+        std::thread::spawn(move || {
+            match handle {
+                // `HANDLE` is a raw pointer and not `Send`, so it was carried
+                // into the UI payload as an integer and back again here.
+                Some(p) => unsafe {
+                    let h = HANDLE(p as *mut std::ffi::c_void);
+                    WaitForSingleObject(h, INFINITE);
+                    let _ = CloseHandle(h);
+                },
+                // The shell used DDE and gave us no process to watch. Give the
+                // installer time to finish, then rescan once.
+                None => std::thread::sleep(std::time::Duration::from_secs(30)),
+            }
+            post(hwnd, WM_APP_INSTALL_DONE, Payload::InstallDone);
+        });
+        self.status = format!("已启动 {} 的安装程序  ·  安装完成后会自动刷新列表", name);
         self.invalidate();
     }
 
-    /// The awaited installer exited. Clear every busy flag: one waiter wakes
-    /// per launch, and leaving a stale flag would freeze that row's button.
+    /// The awaited installer exited. Clear every busy flag, release the writer
+    /// slot and immediately start the next queued install, if any.
     pub fn finish_installs(&mut self) {
         for t in &mut self.downloads {
             t.installing = false;
+        }
+        let finished = crate::queue::finish_active("ok", None);
+        if finished.is_some() && crate::queue::pending_count() > 0 {
+            self.start_next_queued_install();
         }
     }
 
@@ -657,6 +735,7 @@ impl AppState {
             portable,
             publisher,
             note: None,
+            verified: None,
             stopping: false,
         });
         id
@@ -687,8 +766,7 @@ impl AppState {
     /// uses so both flows behave the same.
     pub(crate) fn disk_headroom_ok() -> Result<(), String> {
         const HEADROOM: u64 = 64 * 1024 * 1024;
-        let dir = std::env::temp_dir().join("AllStore");
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = updates_ui::temp_dir();
         match Self::free_space(&dir.to_string_lossy()) {
             Some(free) if free < HEADROOM => Err(format!(
                 "磁盘空间不足（剩余 {}，至少需要 {}+）",
@@ -826,12 +904,28 @@ impl AppState {
                             &ext,
                             hash.as_deref(),
                         )
-                        .map(|path| crate::updates_ui::Delivered { path, note: None });
+                        .map(|path| crate::updates_ui::Delivered {
+                            path,
+                            note: None,
+                            trust: if hash.is_some() {
+                                crate::trust::Trust::Hash
+                            } else {
+                                crate::trust::Trust::Link
+                            },
+                        });
                         post(h, WM_APP_DL_DONE, Payload::DlDone { id, result });
                         return;
                     }
                     Err(e) => {
-                        post(h, WM_APP_DL_DONE, Payload::DlDone { id, result: Err(e) });
+                        let failure = Failure::link_dead(e);
+                        post(
+                            h,
+                            WM_APP_DL_DONE,
+                            Payload::DlDone {
+                                id,
+                                result: Err(failure),
+                            },
+                        );
                         return;
                     }
                 }
@@ -854,12 +948,13 @@ impl AppState {
                     publisher.as_deref(),
                     Some(&part_key),
                 );
-                // A content mismatch is deterministic: retrying downloads the
-                // same wrong bytes three times and floods a broken CDN.
+                // Only a transient failure (network hiccup, 5xx, truncated
+                // stream) is worth retrying the same address. A dead link, a
+                // digest mismatch or a local disk error is deterministic.
                 if r.is_ok()
                     || cancel.load(Ordering::Relaxed)
                     || attempt >= MAX_RETRIES
-                    || r.as_ref().is_err_and(|e| crate::hash::is_mismatch(e))
+                    || r.as_ref().is_err_and(|e| !e.retry_same_url())
                 {
                     break r;
                 }
@@ -874,14 +969,14 @@ impl AppState {
                     )),
                 );
                 if !sleep_cancelable(wait, &cancel) {
-                    break Err("已暂停".into());
+                    break Err(Failure::cancelled("已暂停"));
                 }
             };
             // A checksum that never matches the served bytes is a broken
             // mirror pair, not a flaky link: remember it so the row stops
             // being offered instead of failing on every retry.
             if let Err(e) = &result
-                && crate::hash::is_mismatch(e)
+                && e.kind == FailureKind::Integrity
                 && part_key.starts_with("choco:")
             {
                 crate::choco::poison_broken_link(&part_key, &url);
@@ -910,6 +1005,7 @@ impl AppState {
                 portable: t.portable,
                 publisher: t.publisher.clone(),
                 note: t.note.clone(),
+                verified: t.verified,
             })
             .collect();
         persist::save(&snap);
@@ -919,6 +1015,10 @@ impl AppState {
     /// saved by a killed process becomes `Paused` (never auto-reconnect), and
     /// a done task whose file vanished is marked failed with a clear message.
     pub(crate) fn restore_downloads(&mut self) {
+        let restored_queue = crate::queue::restore();
+        if restored_queue > 0 {
+            net::log(&format!("QUEUE restored={restored_queue} from state.db"));
+        }
         let snaps = crate::persist::load();
         if snaps.is_empty() {
             return;
@@ -944,7 +1044,7 @@ impl AppState {
                         .is_some_and(|p| std::path::Path::new(p).is_file());
                     if !alive {
                         state = DlState::Failed;
-                        error = Some("安装包已不在 Downloads 中，请重新下载".into());
+                        error = Some("安装包已不在下载目录中，请重新下载".into());
                         path = None;
                     }
                 }
@@ -977,6 +1077,7 @@ impl AppState {
                 portable: s.portable,
                 publisher: s.publisher,
                 note: s.note,
+                verified: s.verified,
                 stopping: false,
             });
             restored += 1;
@@ -1109,7 +1210,7 @@ impl AppState {
         }
     }
 
-    pub fn on_dl_done(&mut self, id: u64, result: Result<updates_ui::Delivered, String>) {
+    pub fn on_dl_done(&mut self, id: u64, result: Result<updates_ui::Delivered, Failure>) {
         let Some(t) = self.downloads.iter_mut().find(|t| t.id == id) else {
             return;
         };
@@ -1121,16 +1222,17 @@ impl AppState {
                 t.path = Some(path.clone());
                 t.error = None;
                 t.note = done.note.clone();
+                t.verified = Some(done.trust);
                 t.done = t.total.max(t.done);
                 t.speed = 0.0;
                 t.disk_speed = 0.0;
-                // The installer now lives in Downloads; the staging partial
+                // The installer now lives in the download folder; the staging partial
                 // is redundant. Remove it after the rename/copy succeeded.
                 let _ = std::fs::remove_file(updates_ui::part_path(&t.name, &t.url));
                 let short = path.rsplit(['\\', '/']).next().unwrap_or(&path);
                 self.status = match &done.note {
                     Some(signer) => format!("✓ {} 已下载（已核验发布者 {}）", t.name, signer),
-                    None => format!("✓ {} 已下载到 Downloads（{}）", t.name, short),
+                    None => format!("✓ {} 已下载到下载目录（{}）", t.name, short),
                 };
                 crate::toast::download_done(&t.name, short);
             }
@@ -1144,15 +1246,15 @@ impl AppState {
                 } else {
                     DlState::Failed
                 };
-                t.error = Some(e.clone());
+                t.error = Some(e.message.clone());
                 t.speed = 0.0;
                 t.disk_speed = 0.0;
                 // A third-party CDN object can disappear while the catalog
                 // still advertises it. Ask the Lenovo source for the same app
                 // once before giving up.
-                let retryable = link_retryable(t.failover, &t.url, &e);
+                let retryable = link_retryable(t.failover, &t.url, e.kind);
                 let (name, id) = (t.name.clone(), t.id);
-                self.status = format!("{} 下载未完成：{}", name, e);
+                self.status = format!("{} 下载未完成：{}", name, e.message);
                 if retryable {
                     if let Some(t) = self.downloads.iter_mut().find(|t| t.id == id) {
                         t.failover = true;
@@ -1583,7 +1685,7 @@ impl AppState {
         );
         let sub = if active > 0 {
             format!(
-                "{} 个任务进行中  ·  共 {} 个任务  ·  文件保存在 Downloads",
+                "{} 个任务进行中  ·  共 {} 个任务  ·  文件保存在下载目录",
                 active,
                 self.downloads.len()
             )
@@ -1667,13 +1769,38 @@ impl AppState {
             // Three button slots occupy the right 264 px; keep every text and
             // progress band strictly to their left (0.4.0 negative-width bug).
             let text_right = r.right - 276.0;
+            // Finished rows carry a trust badge; the name yields space to it.
+            let trust = (t.state == DlState::Done).then(|| {
+                t.verified.unwrap_or(if t.hash.is_some() {
+                    crate::trust::Trust::Hash
+                } else {
+                    crate::trust::Trust::Link
+                })
+            });
+            let badge_w = trust
+                .map(|tr| (self.gfx.measure_width(tr.short(), 10, true) + 18.0).min(140.0))
+                .unwrap_or(0.0);
+            let name_right = if badge_w > 0.0 {
+                text_right - badge_w - 8.0
+            } else {
+                text_right
+            };
             self.gfx.text(
                 &t.name,
-                gfx::rect(tx, r.top + 14.0, text_right, r.top + 38.0),
+                gfx::rect(tx, r.top + 14.0, name_right, r.top + 38.0),
                 14,
                 true,
                 p.text,
             );
+            if let Some(tr) = trust {
+                let (bg, fg) = match tr {
+                    crate::trust::Trust::Link => (p.subtle, p.sub),
+                    _ => (p.accent_soft, p.accent),
+                };
+                let pill = gfx::rect(text_right - badge_w, r.top + 18.0, text_right, r.top + 38.0);
+                self.gfx.round(pill, 9.0, bg);
+                self.gfx.center_text(tr.short(), pill, 10, true, fg);
+            }
 
             let (label, color) = match t.state {
                 DlState::Queued => ("等待下载…".to_string(), p.sub),
@@ -2011,6 +2138,7 @@ mod tests {
             portable: false,
             publisher: None,
             note: None,
+            verified: None,
             stopping: false,
         }
     }
@@ -2059,57 +2187,45 @@ mod tests {
     }
 
     #[test]
-    fn only_dead_third_party_links_trigger_a_failover() {
-        let dead = "服务器返回 HTTP 404（Err-Code: -46628）";
-        assert!(link_retryable(false, "https://webcdn.m.qq.com/x.exe", dead));
-        // The release copy no longer shows status codes, so the semantic
-        // wording must trigger the same failover as the legacy snapshot.
-        assert!(link_retryable(
-            false,
-            "https://webcdn.m.qq.com/x.exe",
-            "下载地址已失效，请重新获取"
-        ));
-        // DNS / connection failures are just as dead as a 404 and must fan out
-        // to another source; the Tencent CDN mostly fails this way.
-        assert!(link_retryable(
-            false,
-            "https://webcdn.m.qq.com/x.exe",
-            "无法解析下载服务器域名（0x80072EE7）"
-        ));
-        assert!(link_retryable(
-            false,
-            "https://webcdn.m.qq.com/x.exe",
-            "无法连接下载服务器（0x80072EFD）"
-        ));
-        assert!(link_retryable(
-            false,
-            "https://webcdn.m.qq.com/x.exe",
-            "连接下载服务器超时（0x80072EE2）"
-        ));
-        // Disk / user-driven failures stay put.
-        assert!(!link_retryable(
-            false,
-            "https://webcdn.m.qq.com/x.exe",
-            "写入磁盘失败：磁盘空间不足"
-        ));
+    fn only_dead_or_transient_transfers_trigger_a_failover() {
+        let url = "https://webcdn.m.qq.com/x.exe";
+        // A 404/410/403 endpoint and a host that fails to resolve are equally
+        // dead and must fan out to another source.
+        assert!(link_retryable(false, url, FailureKind::LinkDead));
+        // A transient failure only reaches failover after its retries ran out.
+        assert!(link_retryable(false, url, FailureKind::Transient));
+        // Disk, user-driven and integrity failures stay put.
+        for kind in [
+            FailureKind::Local,
+            FailureKind::Integrity,
+            FailureKind::Cancelled,
+            FailureKind::InvalidPackage,
+        ] {
+            assert!(
+                !link_retryable(false, url, kind),
+                "{kind:?} must not trigger a failover"
+            );
+        }
         assert!(
-            !link_retryable(true, "https://webcdn.m.qq.com/x.exe", dead),
+            !link_retryable(true, url, FailureKind::LinkDead),
             "a second failure must be final"
         );
-
+        assert!(
+            !link_retryable(false, url, FailureKind::Integrity),
+            "a digest mismatch is the same on every source"
+        );
         assert!(
             !link_retryable(
                 false,
                 "https://pc-store.lenovomm.cn/dlservice/download?softid=L1",
-                dead
+                FailureKind::LinkDead
             ),
             "Lenovo links are generated per request"
         );
-        assert!(!link_retryable(
-            false,
-            "https://webcdn.m.qq.com/x.exe",
-            "已暂停"
-        ));
+        assert!(
+            link_retryable(false, "gh:owner/repo", FailureKind::Transient),
+            "a lazy GitHub address can resolve to nothing and should fail over"
+        );
     }
 
     #[test]

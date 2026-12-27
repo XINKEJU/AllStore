@@ -15,10 +15,10 @@ use windows::Win32::UI::Shell::{
 
 use crate::app::{
     AppState, BTN_H, FocusHit, GAP, HIT_SET_ACCENT, HIT_SET_ADD, HIT_SET_BACKGROUND,
-    HIT_SET_CONCURRENCY, HIT_SET_DIR, HIT_SET_DIR_RESET, HIT_SET_FIELD, HIT_SET_MOTION,
-    HIT_SET_QUIET, HIT_SET_REMOVE, HIT_SET_SELF_CHECK, HIT_SET_SELF_GET, HIT_SET_STARTUP,
-    HIT_SET_THEME, HIT_SET_TOGGLE, NAV_W, PAD, STATUS_H, TOP_H, WM_APP_SELFUPDATE, draw_button,
-    in_rect, post,
+    HIT_SET_CLEAR_CACHE, HIT_SET_CONCURRENCY, HIT_SET_DIR, HIT_SET_DIR_RESET, HIT_SET_EXPORT_DIAG,
+    HIT_SET_FIELD, HIT_SET_IMPORT_JSON, HIT_SET_MOTION, HIT_SET_QUIET, HIT_SET_REBUILD,
+    HIT_SET_REMOVE, HIT_SET_SELF_CHECK, HIT_SET_SELF_GET, HIT_SET_STARTUP, HIT_SET_THEME,
+    HIT_SET_TOGGLE, NAV_W, PAD, STATUS_H, TOP_H, WM_APP_SELFUPDATE, draw_button, in_rect, post,
 };
 use crate::downloads;
 use crate::gfx;
@@ -71,6 +71,20 @@ const BACKGROUND_W: [f32; 4] = [64.0, 72.0, 72.0, 64.0];
 const BACKGROUND_HOURS: [u8; 3] = [6, 12, 24];
 const QUIET_LABELS: [&str; 2] = ["开启", "关闭"];
 const QUIET_W: [f32; 2] = [64.0, 64.0];
+/// Diagnostics panel: storage line, one row per built-in source, and the
+/// four cache actions along the bottom of the card.
+const DIAG_ROW_H: f32 = 22.0;
+const DIAG_ROWS: usize = 6;
+const DIAG_LABELS: [&str; 4] = ["清理缓存", "重建索引", "从 JSON 迁移", "导出诊断"];
+const DIAG_BTN_W: [f32; 4] = [88.0, 88.0, 110.0, 96.0];
+fn diag_kind(i: usize) -> u8 {
+    match i {
+        0 => HIT_SET_CLEAR_CACHE,
+        1 => HIT_SET_REBUILD,
+        2 => HIT_SET_IMPORT_JSON,
+        _ => HIT_SET_EXPORT_DIAG,
+    }
+}
 const _: () = assert!(MOTION_LABELS.len() == MOTION_W.len());
 // A theme chip without a label used to index past the end of the label array.
 const _: () = assert!(THEME_LABELS.len() == THEME_W.len());
@@ -105,6 +119,9 @@ struct Layout {
     src_header_y: f32,
     custom_header_y: f32,
     dir_header_y: f32,
+    diag_header_y: f32,
+    diag_card: D2D_RECT_F,
+    diag_buttons: Vec<D2D_RECT_F>,
     about_header_y: f32,
     bottom: f32,
 }
@@ -297,7 +314,28 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
         })
         .collect();
 
-    let about_header_y = dir_card.bottom + SECTION_GAP;
+    let diag_header_y = dir_card.bottom + SECTION_GAP;
+    let diag_y = diag_header_y + HEADER_H;
+    let diag_card = gfx::rect(
+        x0,
+        diag_y,
+        x1,
+        diag_y + CARD_PAD * 2.0 + 26.0 + DIAG_ROWS as f32 * DIAG_ROW_H + 10.0 + BTN_H,
+    );
+    let mut diag_buttons = Vec::with_capacity(DIAG_LABELS.len());
+    let mut dx = x0 + INSET;
+    for w in DIAG_BTN_W {
+        let r = gfx::rect(
+            dx,
+            diag_card.bottom - CARD_PAD - BTN_H,
+            dx + w,
+            diag_card.bottom - CARD_PAD,
+        );
+        dx = r.right + 8.0;
+        diag_buttons.push(r);
+    }
+
+    let about_header_y = diag_card.bottom + SECTION_GAP;
     y = about_header_y + HEADER_H;
     let about_card = gfx::rect(x0, y, x1, y + 96.0);
     let about_get = gfx::rect(
@@ -340,6 +378,9 @@ fn layout_at(w: f32, scroll: f32, custom: usize) -> Layout {
         src_header_y,
         custom_header_y,
         dir_header_y,
+        diag_header_y,
+        diag_card,
+        diag_buttons,
         about_header_y,
         bottom: about_card.bottom + 24.0,
     }
@@ -391,6 +432,9 @@ pub(crate) fn focus_targets(st: &AppState) -> Vec<FocusHit> {
     for (i, r) in l.startup_chips.iter().enumerate() {
         out.push(FocusHit::new(*r, HIT_SET_STARTUP, i));
     }
+    for (i, r) in l.diag_buttons.iter().enumerate() {
+        out.push(FocusHit::new(*r, diag_kind(i), 0));
+    }
     out.push(FocusHit::new(l.about_check, HIT_SET_SELF_CHECK, 0));
     out.push(FocusHit::new(l.about_get, HIT_SET_SELF_GET, 0));
     out
@@ -408,7 +452,7 @@ pub(crate) fn hit_targets(st: &AppState, x: f32, y: f32) -> Option<(u8, usize)> 
 /// instead of falling through to the shared handlers. They used to be a
 /// contiguous id range, which silently orphaned every id added after it — the
 /// motion and background chips were drawn, hovered, and then dropped.
-pub(crate) const WIDGET_KINDS: [u8; 15] = [
+pub(crate) const WIDGET_KINDS: [u8; 19] = [
     HIT_SET_TOGGLE,
     HIT_SET_FIELD,
     HIT_SET_ADD,
@@ -424,6 +468,10 @@ pub(crate) const WIDGET_KINDS: [u8; 15] = [
     HIT_SET_STARTUP,
     HIT_SET_SELF_CHECK,
     HIT_SET_SELF_GET,
+    HIT_SET_CLEAR_CACHE,
+    HIT_SET_REBUILD,
+    HIT_SET_IMPORT_JSON,
+    HIT_SET_EXPORT_DIAG,
 ];
 
 pub(crate) fn owns(kind: u8) -> bool {
@@ -647,6 +695,41 @@ pub(crate) fn apply(st: &mut AppState, kind: u8, idx: usize) {
             st.status = match mode {
                 AccentMode::System => "强调色已跟随 Windows 主题色".into(),
                 AccentMode::Brand => "强调色已固定为品牌蓝".into(),
+            };
+            st.invalidate();
+        }
+        HIT_SET_CLEAR_CACHE => {
+            if crate::db::clear_cache_tables().is_some() {
+                st.refresh_diagnostics();
+                st.status = "缓存索引已清理  ·  下次刷新或重启会重新生成".into();
+            } else {
+                st.status = "缓存清理失败：本地数据库不可用".into();
+            }
+            st.invalidate();
+        }
+        HIT_SET_REBUILD => {
+            if crate::db::clear_cache_tables().is_some() {
+                st.refresh_diagnostics();
+                reload_catalog(st);
+            } else {
+                st.status = "重建索引失败：本地数据库不可用".into();
+            }
+            st.invalidate();
+        }
+        HIT_SET_IMPORT_JSON => {
+            if crate::db::import_legacy_json() {
+                st.refresh_diagnostics();
+                crate::app::start_load(st.hwnd_usize());
+                st.invalidate();
+            } else {
+                st.status = "重新导入失败：数据库不可用或没有旧 JSON 备份".into();
+                st.invalidate();
+            }
+        }
+        HIT_SET_EXPORT_DIAG => {
+            st.status = match crate::db::export_diagnostics() {
+                Some(p) => format!("诊断包已导出：{}", p.display()),
+                None => "诊断包导出失败".into(),
             };
             st.invalidate();
         }
@@ -1375,6 +1458,56 @@ impl AppState {
                 11,
                 false,
                 p.sub,
+            );
+        }
+
+        // --- storage & diagnostics -------------------------------------------
+        self.gfx.text(
+            "存储与诊断",
+            gfx::rect(x0, l.diag_header_y, l.x1, l.diag_header_y + 26.0),
+            12,
+            true,
+            p.sub,
+        );
+        self.gfx.round(l.diag_card, 14.0, p.card);
+        self.gfx.outline(l.diag_card, 14.0, p.border, 0.8);
+        self.gfx.text(
+            &self.diag_storage,
+            gfx::rect(
+                l.diag_card.left + INSET,
+                l.diag_card.top + CARD_PAD,
+                l.diag_card.right - INSET,
+                l.diag_card.top + CARD_PAD + 24.0,
+            ),
+            12,
+            true,
+            p.text,
+        );
+        let rows_top = l.diag_card.top + CARD_PAD + 26.0;
+        for (i, line) in self.diag_sources.iter().take(DIAG_ROWS).enumerate() {
+            let top = rows_top + DIAG_ROW_H * i as f32;
+            self.gfx.text(
+                line,
+                gfx::rect(
+                    l.diag_card.left + INSET,
+                    top,
+                    l.diag_card.right - INSET,
+                    top + DIAG_ROW_H,
+                ),
+                11,
+                false,
+                p.sub,
+            );
+        }
+        for (i, r) in l.diag_buttons.iter().enumerate() {
+            draw_button(
+                &mut self.gfx,
+                p,
+                *r,
+                DIAG_LABELS[i],
+                false,
+                self.hover == Some((diag_kind(i), 0)),
+                false,
             );
         }
 

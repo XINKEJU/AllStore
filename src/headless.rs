@@ -42,7 +42,7 @@ pub fn run_update_check(force: bool) -> i32 {
     let token = match crate::net::register() {
         Ok(t) => t,
         Err(e) => {
-            crate::net::log(&format!("UPDATE headless register failed: {e}"));
+            crate::net::error(&format!("UPDATE headless register failed: {e}"));
             return 1;
         }
     };
@@ -50,7 +50,7 @@ pub fn run_update_check(force: bool) -> i32 {
     let result = match crate::update::check(&token, &mut |_, _| {}) {
         Ok(r) => r,
         Err(e) => {
-            crate::net::log(&format!("UPDATE headless check failed: {e}"));
+            crate::net::error(&format!("UPDATE headless check failed: {e}"));
             return 1;
         }
     };

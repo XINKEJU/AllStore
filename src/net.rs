@@ -17,18 +17,68 @@ use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Networking::WinInet::InternetGetConnectedState;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
+use crate::failure::{Failure, FailureKind};
 use crate::model::{self, App, BASE, CH, ClassGroup, Detail};
 
-/// Local diagnostic log (never transmitted anywhere). Bounded so a long
-/// session cannot grow it without limit; response bodies are never logged.
-pub fn log(msg: &str) {
-    let dir = std::env::var("TEMP").unwrap_or_else(|_| ".".into());
-    let path = format!("{}\\allstore.log", dir);
-    if let Ok(md) = std::fs::metadata(&path)
-        && md.len() > 1_048_576
+/// Local diagnostic log (never transmitted anywhere). Bounded twice: a size
+/// ceiling rotates the file to `allstore.log.1` (one generation kept, so the
+/// session that triggered the failure is still inspectable), and
+/// `ALLSTORE_LOG_LEVEL=error|warn|info` filters verbosity. Response bodies are
+/// never logged.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum LogLevel {
+    Error = 0,
+    Warn = 1,
+    Info = 2,
+}
+
+const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Largest buffer requested from one `WinHttpQueryDataAvailable` read. A
+/// server-reported size is not trusted: without a ceiling a bogus value makes
+/// a single allocation grab gigabytes.
+const MAX_READ_CHUNK: u32 = 1024 * 1024;
+/// Ceiling for non-streamed responses (JSON APIs, manifests). Bodies beyond
+/// this are refused instead of buffered to the memory limit.
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+fn log_threshold() -> LogLevel {
+    match std::env::var("ALLSTORE_LOG_LEVEL")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
     {
-        let _ = std::fs::remove_file(&path);
+        "error" => LogLevel::Error,
+        "warn" | "warning" => LogLevel::Warn,
+        _ => LogLevel::Info,
     }
+}
+
+fn log_path() -> String {
+    let dir = std::env::var("TEMP").unwrap_or_else(|_| ".".into());
+    format!("{}\\allstore.log", dir)
+}
+
+/// Rotate when the active log exceeds `max` bytes. Renames to `<path>.1`,
+/// replacing any previous generation, instead of deleting the history.
+fn rotate_if_needed(path: &str, max: u64) {
+    let Ok(md) = std::fs::metadata(path) else {
+        return;
+    };
+    if md.len() <= max {
+        return;
+    }
+    let backup = format!("{}.1", path);
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::rename(path, &backup);
+}
+
+pub fn log_at(level: LogLevel, msg: &str) {
+    if level > log_threshold() {
+        return;
+    }
+    let path = log_path();
+    rotate_if_needed(&path, LOG_MAX_BYTES);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -38,8 +88,25 @@ pub fn log(msg: &str) {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let _ = writeln!(f, "{} {}", ts, msg);
+        let tag = match level {
+            LogLevel::Info => "INFO ",
+            LogLevel::Warn => "WARN ",
+            LogLevel::Error => "ERROR",
+        };
+        let _ = writeln!(f, "{} [{}] {}", ts, tag, msg);
     }
+}
+
+pub fn log(msg: &str) {
+    log_at(LogLevel::Info, msg);
+}
+
+pub fn warn(msg: &str) {
+    log_at(LogLevel::Warn, msg);
+}
+
+pub fn error(msg: &str) {
+    log_at(LogLevel::Error, msg);
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -152,17 +219,18 @@ fn normalize_pac_proxy(raw: &str) -> Option<String> {
         if token.is_empty() {
             continue;
         }
-        // `DIRECT` carries no address, so it never splits into keyword + host.
+        // `PROXY a:80; DIRECT` means "proxy first, direct only as fallback".
+        // WinHTTP cannot encode a fallback list, so honour the proxy part and
+        // ignore DIRECT whenever a usable proxy token is present.
         if token.eq_ignore_ascii_case("DIRECT") {
-            return None;
+            continue;
         }
         let (kind, addr) = match token.split_once(char::is_whitespace) {
             Some((k, a)) => (k.to_ascii_uppercase(), a.trim()),
             None => ("PROXY".to_string(), token),
         };
         match kind.as_str() {
-            "DIRECT" => return None,
-            // WinHTTP cannot speak SOCKS, so such a script means "no proxy".
+            // WinHTTP cannot speak SOCKS, so such a token is skipped.
             "PROXY" | "HTTP" | "HTTPS" if !addr.is_empty() => parts.push(addr),
             _ => {}
         }
@@ -351,9 +419,9 @@ impl Handles {
             strings: Vec::new(),
         }
     }
-    fn add(&mut self, h: *mut c_void) -> Result<*mut c_void, String> {
+    fn add(&mut self, h: *mut c_void) -> Result<*mut c_void, Failure> {
         if h.is_null() {
-            return Err("网络组件初始化失败，请重启软件".into());
+            return Err(Failure::local("网络组件初始化失败，请重启软件"));
         }
         self.handles.push(h);
         Ok(h)
@@ -436,6 +504,8 @@ type MetaSink<'a> = Option<&'a mut dyn FnMut(u64, bool)>;
 struct OneResp {
     status: u32,
     location: Option<String>,
+    etag: Option<String>,
+    last_modified: Option<String>,
     content_length: Option<u64>,
     bytes: Vec<u8>,
     /// Bytes read from this response body (a 206 body = remaining range).
@@ -462,11 +532,10 @@ pub fn parse_content_range(v: &str) -> Option<(u64, u64)> {
 
 /// WinHTTP reports transport trouble as an HRESULT, which reads as
 /// `0x80072EE7` in a download row. Map the codes a user can actually hit onto
-/// plain Chinese; the wording deliberately contains `无法解析` / `无法连接` /
-/// `超时` because [`crate::downloads::link_retryable`] treats those as "this
-/// link is dead, try another source".
-fn transport_err(e: &windows::core::Error) -> String {
-    friendly_transport_code(e.code().0 as u32)
+/// plain Chinese. The failure kind is always transient here; callers decide
+/// whether to retry or to try another source.
+fn transport_err(e: &windows::core::Error) -> Failure {
+    Failure::transient(friendly_transport_code(e.code().0 as u32))
 }
 
 /// Same wording as [`transport_err`], callable from a saved error string that
@@ -554,9 +623,9 @@ fn one_attempt(
     meta: &mut MetaSink<'_>,
     route: &SessionProxy,
     wrote: &mut bool,
-) -> Result<OneResp, String> {
+) -> Result<OneResp, Failure> {
     unsafe {
-        let u = split_url(url)?;
+        let u = split_url(url).map_err(Failure::link_dead)?;
         let mut handles = Handles::new();
         let access = match route {
             SessionProxy::Auto => WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -627,6 +696,8 @@ fn one_attempt(
             return Ok(OneResp {
                 status,
                 location: query_header(request, WINHTTP_QUERY_LOCATION),
+                etag: query_header(request, WINHTTP_QUERY_ETAG),
+                last_modified: query_header(request, WINHTTP_QUERY_LAST_MODIFIED),
                 content_length,
                 bytes: Vec::new(),
                 total: 0,
@@ -657,19 +728,15 @@ fn one_attempt(
         loop {
             let mut available = 0u32;
             WinHttpQueryDataAvailable(request, &mut available)
-                .map_err(|e| format!("查询响应数据失败：{}", e))?;
+                .map_err(|e| Failure::transient(format!("查询响应数据失败：{}", e)))?;
             if available == 0 {
                 break;
             }
-            let mut buf = vec![0u8; available as usize];
+            let want = available.min(MAX_READ_CHUNK);
+            let mut buf = vec![0u8; want as usize];
             let mut read = 0u32;
-            WinHttpReadData(
-                request,
-                buf.as_mut_ptr() as *mut c_void,
-                available,
-                &mut read,
-            )
-            .map_err(|e| transport_err(&e))?;
+            WinHttpReadData(request, buf.as_mut_ptr() as *mut c_void, want, &mut read)
+                .map_err(|e| transport_err(&e))?;
             buf.truncate(read as usize);
             if buf.is_empty() {
                 break;
@@ -680,13 +747,19 @@ fn one_attempt(
                 // a second copy of the file.
                 *wrote = true;
                 if !f(&buf) {
-                    return Err("下载被中止".into());
+                    return Err(Failure::cancelled("下载被中止"));
                 }
                 continue;
             }
             // Error bodies are only kept for diagnostics.
             if !success && bytes.len() >= 4096 {
                 continue;
+            }
+            if bytes.len().saturating_add(buf.len()) > MAX_RESPONSE_BYTES {
+                return Err(Failure::invalid_package(format!(
+                    "响应内容超过 {} 安全上限，已停止读取",
+                    MAX_RESPONSE_BYTES / (1024 * 1024)
+                )));
             }
             bytes.extend_from_slice(&buf);
         }
@@ -705,12 +778,16 @@ fn one_attempt(
                         && whole_total == Some(total)
                 });
             if !valid {
-                return Err("服务器返回的续传范围无效，已停止本次下载".into());
+                return Err(Failure::invalid_package(
+                    "服务器返回的续传范围无效，已停止本次下载",
+                ));
             }
         }
         Ok(OneResp {
             status,
             location: None,
+            etag: query_header(request, WINHTTP_QUERY_ETAG),
+            last_modified: query_header(request, WINHTTP_QUERY_LAST_MODIFIED),
             content_length,
             bytes,
             total,
@@ -736,7 +813,7 @@ fn one(
     body: Option<&[u8]>,
     sink: &mut Sink<'_>,
     meta: &mut MetaSink<'_>,
-) -> Result<OneResp, String> {
+) -> Result<OneResp, Failure> {
     let route = session_proxy(url);
     if route == SessionProxy::Direct {
         let mut wrote = false;
@@ -782,8 +859,7 @@ fn one(
 
 /// Turn a failed HTTP attempt into a line a user can act on. CDN error bodies
 /// are JSON blobs (`{"errorcode":-46628,...}`) that mean nothing in a list row,
-/// so they are dropped in favour of a short explanation. The status code stays
-/// in the text because [`crate::downloads::link_retryable`] keys off it.
+/// so they are dropped in favour of a short explanation.
 pub(crate) fn friendly_http_error(status: u32, body: &[u8]) -> String {
     let base = match status {
         404 | 410 => "下载地址已失效，请重新获取".to_string(),
@@ -806,10 +882,26 @@ pub(crate) fn friendly_http_error(status: u32, body: &[u8]) -> String {
     }
 }
 
+/// Classify a failed HTTP status for the retry/failover decisions: a busy or
+/// broken server is worth retrying, a gone object is worth another source, and
+/// a proxy demanding credentials is a local configuration problem.
+fn http_failure(status: u32, body: &[u8]) -> Failure {
+    let kind = match status {
+        407 => FailureKind::Local,
+        429 | 500..=599 => FailureKind::Transient,
+        _ => FailureKind::LinkDead,
+    };
+    Failure::new(kind, friendly_http_error(status, body))
+}
+
 pub struct HttpResponse {
     pub bytes: Vec<u8>,
     pub final_url: String,
     pub content_length: Option<u64>,
+    /// HTTP status of the final response ( notably 304 for conditional GET ).
+    pub status: u32,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
     /// True when the server honoured a Range request with 206.
     pub resumed: bool,
     /// Size of the complete file (206: range start + length, 200: length).
@@ -827,7 +919,7 @@ fn request(
     body: Option<&[u8]>,
     mut sink: Sink<'_>,
     mut meta: MetaSink<'_>,
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, Failure> {
     let streaming = sink.is_some();
     let mut current = url.to_string();
     let mut cur_method = method.to_string();
@@ -853,9 +945,24 @@ fn request(
             r.status,
             r.total
         ));
+        if r.status == 304 {
+            return Ok(HttpResponse {
+                bytes: Vec::new(),
+                final_url: current,
+                content_length: None,
+                status: 304,
+                etag: r.etag,
+                last_modified: r.last_modified,
+                resumed: false,
+                whole_total: 0,
+            });
+        }
         if (300..400).contains(&r.status) {
             let Some(loc) = r.location else {
-                return Err(format!("服务器返回 HTTP {} 但没有重定向地址", r.status));
+                return Err(Failure::link_dead(format!(
+                    "服务器返回 HTTP {} 但没有重定向地址",
+                    r.status
+                )));
             };
             current = resolve_location(&current, &loc);
             // 301/302/303 turn POST into GET and drop the request body.
@@ -866,31 +973,34 @@ fn request(
             continue;
         }
         if !(200..300).contains(&r.status) {
-            return Err(friendly_http_error(r.status, &r.bytes));
+            return Err(http_failure(r.status, &r.bytes));
         }
         if streaming {
             if let Some(expected) = r.content_length
                 && expected > 0
                 && r.total != expected
             {
-                return Err(format!(
+                return Err(Failure::transient(format!(
                     "下载不完整：应为 {} 字节，实际 {} 字节",
                     expected, r.total
-                ));
+                )));
             }
             if r.total == 0 {
-                return Err("下载内容为空（服务器未返回安装包）".into());
+                return Err(Failure::transient("下载内容为空（服务器未返回安装包）"));
             }
         }
         return Ok(HttpResponse {
             bytes: r.bytes,
             final_url: current,
             content_length: r.content_length,
+            status: r.status,
+            etag: r.etag,
+            last_modified: r.last_modified,
             resumed: r.status == 206,
             whole_total: r.whole_total,
         });
     }
-    Err("重定向次数过多，已放弃下载".into())
+    Err(Failure::link_dead("重定向次数过多，已放弃下载"))
 }
 
 /// JSON/API request: body is returned, no streaming sink.
@@ -900,7 +1010,9 @@ fn http(
     headers: &[(&str, String)],
     body: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
-    request(method, url, headers, &[], body, None, None).map(|r| r.bytes)
+    request(method, url, headers, &[], body, None, None)
+        .map(|r| r.bytes)
+        .map_err(|e| e.message)
 }
 
 fn identity_headers(token: &str) -> Vec<(&'static str, String)> {
@@ -1038,7 +1150,7 @@ fn probe_status(method: &str, url: &str, ranged: bool) -> Option<u32> {
         let r = match one(method, &current, &[], carry, None, &mut sink, &mut meta) {
             Ok(r) => r,
             // Body bytes arrived before the sink aborted — the object exists.
-            Err(e) if e.contains("下载被中止") => return Some(200),
+            Err(e) if e.kind == FailureKind::Cancelled => return Some(200),
             Err(_) => return None,
         };
         if (300..400).contains(&r.status) {
@@ -1108,7 +1220,7 @@ pub fn fetch_binary_limited(url: &str, limit: u64) -> Result<Vec<u8>, String> {
     if over {
         return Err(format!("返回内容超过 {} 上限", limit));
     }
-    result?;
+    result.map_err(|e| e.message)?;
     Ok(out)
 }
 
@@ -1116,13 +1228,46 @@ pub fn fetch_binary_limited(url: &str, limit: u64) -> Result<Vec<u8>, String> {
 /// `releases/latest` answers with a redirect whose path *is* the tag, so the
 /// resolved address matters as much as the body.
 pub fn get_with(url: &str, headers: &[(&str, String)]) -> Result<HttpResponse, String> {
-    request("GET", url, headers, &[], None, None, None)
+    request("GET", url, headers, &[], None, None, None).map_err(|e| e.message)
 }
 
 /// Same, parsed as JSON (GitHub's API rejects requests with no User-Agent).
 pub fn get_json_with(url: &str, headers: &[(&str, String)]) -> Result<serde_json::Value, String> {
     let body = get_with(url, headers)?.bytes;
     serde_json::from_slice(&body).map_err(|e| format!("JSON：{}", e))
+}
+
+/// Result of a conditional GET: `NotModified` means the cached rows are still
+/// current and the caller must not rewrite them.
+pub enum Conditional<T> {
+    Fresh(T, Option<String>, Option<String>),
+    NotModified,
+}
+
+/// Same as `get_with`, but reports HTTP 304 as `Conditional::NotModified`
+/// instead of an error and returns the response's ETag / Last-Modified.
+pub fn get_conditional(
+    url: &str,
+    headers: &[(&str, String)],
+) -> Result<Conditional<Vec<u8>>, String> {
+    let r = get_with(url, headers)?;
+    if r.status == 304 {
+        return Ok(Conditional::NotModified);
+    }
+    Ok(Conditional::Fresh(r.bytes, r.etag, r.last_modified))
+}
+
+pub fn fetch_json_conditional(
+    url: &str,
+    headers: &[(&str, String)],
+) -> Result<Conditional<serde_json::Value>, String> {
+    match get_conditional(url, headers)? {
+        Conditional::Fresh(bytes, etag, lm) => {
+            let v = serde_json::from_slice(&bytes).map_err(|e| format!("JSON：{e}"))?;
+            Ok(Conditional::Fresh(v, etag, lm))
+        }
+        Conditional::NotModified => Ok(Conditional::NotModified),
+    }
 }
 
 /// Metadata returned after a streamed package download. The final URL lets the
@@ -1141,12 +1286,11 @@ pub struct Fetch {
 /// final response headers arrive so the UI can draw a real percentage from
 /// byte 0. `meta` receives (whole_file_size, is_partial_206). Returning `false`
 /// from the sink aborts the transfer.
-#[allow(dead_code)] // convenience wrapper, exercised by the live tests
 pub fn fetch_binary_stream(
     url: &str,
     sink: &mut dyn FnMut(&[u8]) -> bool,
     meta: &mut dyn FnMut(u64, bool),
-) -> Result<Fetch, String> {
+) -> Result<Fetch, Failure> {
     fetch_binary_stream_resume(url, 0, sink, meta)
 }
 
@@ -1159,7 +1303,7 @@ pub fn fetch_binary_stream_resume(
     from: u64,
     sink: &mut dyn FnMut(&[u8]) -> bool,
     meta: &mut dyn FnMut(u64, bool),
-) -> Result<Fetch, String> {
+) -> Result<Fetch, Failure> {
     let carry: Vec<(&str, String)> = if from > 0 {
         vec![("Range", format!("bytes={}-", from))]
     } else {
@@ -1230,6 +1374,21 @@ mod tests {
     }
 
     #[test]
+    fn http_failures_are_classified_by_status_not_wording() {
+        // Gone / refused objects deserve another source, not three retries.
+        assert_eq!(http_failure(404, b"").kind, FailureKind::LinkDead);
+        assert_eq!(http_failure(410, b"").kind, FailureKind::LinkDead);
+        assert_eq!(http_failure(403, b"").kind, FailureKind::LinkDead);
+        assert!(!http_failure(404, b"").retry_same_url());
+        // Busy server: retry the same address first.
+        assert_eq!(http_failure(500, b"").kind, FailureKind::Transient);
+        assert_eq!(http_failure(429, b"").kind, FailureKind::Transient);
+        assert!(http_failure(503, b"").retry_same_url());
+        // Proxy authentication is a local Windows setting, not a dead link.
+        assert_eq!(http_failure(407, b"").kind, FailureKind::Local);
+    }
+
+    #[test]
     fn parses_content_range_for_resume() {
         assert_eq!(
             parse_content_range("bytes 1048576-2097151/4194304"),
@@ -1262,9 +1421,18 @@ mod tests {
             normalize_pac_proxy("proxy.corp:3128"),
             Some("proxy.corp:3128".into())
         );
-        // "DIRECT" and schemes WinHTTP cannot speak mean "no proxy".
+        // `DIRECT` is only a fallback: a proxy listed before it still wins.
+        assert_eq!(
+            normalize_pac_proxy("PROXY proxy.corp:8080; DIRECT"),
+            Some("proxy.corp:8080".into())
+        );
+        // "DIRECT" alone and schemes WinHTTP cannot speak mean "no proxy".
         assert_eq!(normalize_pac_proxy("DIRECT"), None);
         assert_eq!(normalize_pac_proxy("SOCKS socks.corp:1080"), None);
+        assert_eq!(
+            normalize_pac_proxy("DIRECT; PROXY proxy.corp:3128"),
+            Some("proxy.corp:3128".into())
+        );
         assert_eq!(normalize_pac_proxy(""), None);
     }
 
@@ -1414,6 +1582,35 @@ mod tests {
             "installer downloads need a long receive window"
         );
         assert!(dl.iter().zip(api).all(|(d, a)| *d >= a));
+    }
+
+    #[test]
+    fn oversized_log_rotates_and_keeps_the_previous_generation() {
+        let dir = std::env::temp_dir().join(format!(
+            "allstore-log-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("allstore.log");
+        let p = path.to_string_lossy().to_string();
+        std::fs::write(&path, b"aaaaaaaaaa").unwrap();
+        rotate_if_needed(&p, 5);
+        assert!(!path.exists(), "oversized log must move aside");
+        let old = std::fs::read_to_string(format!("{}.1", p)).unwrap();
+        assert_eq!(old, "aaaaaaaaaa");
+        // A small active log is left alone.
+        std::fs::write(&path, b"bb").unwrap();
+        rotate_if_needed(&p, 5);
+        assert!(path.exists());
+        assert_eq!(
+            std::fs::read_to_string(format!("{}.1", p)).unwrap(),
+            "aaaaaaaaaa",
+            "second rotation keeps only the latest previous generation once exceeded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

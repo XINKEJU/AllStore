@@ -2942,12 +2942,8 @@ impl AppState {
             self.set_apps(self.home.clone(), "推荐应用");
             return;
         }
-        let epoch = self.next_epoch();
-        // Paint the rows we already hold for this category before the request
-        // goes out. A click that leaves the previous page up for a second and
-        // a half reads as a slow app even when the network is the slow part;
-        // the local rows make the switch instant and the worker replaces them
-        // with the full page as soon as it answers.
+        // Rows we already hold for this category: paint them immediately so a
+        // click never waits for the network, whether or not the token is ready.
         let local: Vec<App> = self
             .home
             .iter()
@@ -2958,6 +2954,20 @@ impl AppState {
             })
             .cloned()
             .collect();
+        let epoch = self.next_epoch();
+        // Before the token arrives a network category request can only fail.
+        // Paint the local rows now and leave the online fill-in to `WM_APP_DATA`,
+        // when the token lands — the click is never dropped or left spinning.
+        if self.token.is_empty() {
+            self.set_apps_opts(local, &item.label, true);
+            self.loading = false;
+            self.status = format!(
+                "「{}」·  已显示本地 {} 款  ·  联网后补全…",
+                item.label,
+                self.apps.len()
+            );
+            return;
+        }
         if local.is_empty() {
             self.status = format!("正在加载「{}」…", item.label);
             self.loading = true;
@@ -5275,12 +5285,10 @@ impl AppState {
         match target {
             Some((HIT_SEARCH_BTN, 0)) => self.do_search(),
             Some((HIT_NAV, i)) => {
-                if self.token.is_empty() && self.nav[i].kind == NavKind::Browse {
-                    self.status = "仍在初始化，请稍候…".into();
-                    self.invalidate();
-                } else {
-                    self.select_nav(i);
-                }
+                // A category switch is a local operation first: the cached
+                // catalog is already on screen, so never bounce the click just
+                // because the token register is still in flight.
+                self.select_nav(i);
             }
             Some((HIT_BACK, 0)) => {
                 self.back_to_browse();
@@ -5902,6 +5910,20 @@ impl AppState {
                 self.entry_anim.snap(0.0);
                 self.entry_anim.set(1.0);
                 self.start_anim();
+                // A category may have been opened (or restored from view.json)
+                // before the token arrived. Now that online requests work,
+                // fill that page in without disturbing the local rows or the
+                // scroll position the user is already looking at.
+                if !self.loading
+                    && self.active_nav != 0
+                    && self.mode == Mode::Browse
+                    && self.search.is_empty()
+                {
+                    let scroll = self.scroll;
+                    self.select_nav(self.active_nav);
+                    let max = self.max_scroll();
+                    self.set_scroll(scroll.min(max));
+                }
             }
             (WM_APP_REPAIR, Payload::Repair(apps, epoch)) => {
                 if epoch != DATA_EPOCH.load(Ordering::SeqCst) {
@@ -6386,19 +6408,25 @@ pub fn start_load(hwnd_usize: usize) {
                     // everything. Link probing is deliberately left out so the
                     // catalog can paint before any HEAD probe finishes.
                     let mut progress = |d: usize, t: usize| {
-                        let verb = if warm {
-                            "后台刷新"
+                        if warm {
+                            // Cached rows are already interactive; a status
+                            // update from the background would only flash over
+                            // whatever category the user just opened.
+                            crate::net::log(&format!("后台刷新软件源 {}/{}", d, t));
                         } else {
-                            "正在加载应用目录"
-                        };
-                        post(
-                            hwnd_usize,
-                            WM_APP_STATUS,
-                            Payload::Status(format!("{}软件源 {}/{}…", verb, d, t)),
-                        );
+                            post(
+                                hwnd_usize,
+                                WM_APP_STATUS,
+                                Payload::Status(format!("正在加载应用目录软件源 {}/{}…", d, t)),
+                            );
+                        }
                     };
                     let mut note = |text: &str| {
-                        post(hwnd_usize, WM_APP_STATUS, Payload::Status(text.to_string()));
+                        if warm {
+                            crate::net::log(&format!("CATALOG note {}", text));
+                        } else {
+                            post(hwnd_usize, WM_APP_STATUS, Payload::Status(text.to_string()));
+                        }
                     };
                     let merged =
                         crate::source::catalog_unrepaired(&token, &mut progress, &mut note);
@@ -6440,12 +6468,11 @@ pub fn start_load(hwnd_usize: usize) {
             .iter()
             .any(|d| d == crate::store::NAME);
         if store_on && !crate::store::is_fresh() {
+            // Background shelves report progress to the log only: painting
+            // "正在补充… x/y" over the status bar made a responsive storefront
+            // look stuck while the user was already browsing cached rows.
             let mut tick = |done: usize, total: usize| {
-                post(
-                    hwnd_usize,
-                    WM_APP_STATUS,
-                    Payload::Status(format!("正在补充微软商店目录 {}/{}…", done, total)),
-                );
+                crate::net::log(&format!("STORE shelf {}/{}", done, total));
             };
             if let Ok(rows) = crate::store::catalog(&mut tick)
                 && !rows.is_empty()
@@ -6470,11 +6497,7 @@ pub fn start_load(hwnd_usize: usize) {
             std::thread::spawn(move || {
                 let mut tick = |done: usize, total: usize| {
                     if done == total || done.is_multiple_of(8) {
-                        post(
-                            h,
-                            WM_APP_STATUS,
-                            Payload::Status(format!("正在核对开源软件包 {}/{}…", done, total)),
-                        );
+                        crate::net::log(&format!("CHOCO shelf {}/{}", done, total));
                     }
                 };
                 // Nothing cached at all: paint the name list first, then spend
@@ -6515,11 +6538,7 @@ pub fn start_load(hwnd_usize: usize) {
             std::thread::spawn(move || {
                 let mut tick = |done: usize, total: usize| {
                     if done == total || done.is_multiple_of(256) {
-                        post(
-                            h,
-                            WM_APP_STATUS,
-                            Payload::Status(format!("正在加载开源软件目录 {}/{}…", done, total)),
-                        );
+                        crate::net::log(&format!("SCOOP shelf {}/{}", done, total));
                     }
                 };
                 if let Ok(rows) = crate::scoop::refresh(&mut tick)

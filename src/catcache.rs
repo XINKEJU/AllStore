@@ -45,7 +45,26 @@ pub fn load() -> Option<CatalogCache> {
     if c.apps.is_empty() { None } else { Some(c) }
 }
 
+/// A weak-network sweep that returns a fraction of the usual rows must not
+/// replace the durable baseline: the next launch and every thin-source top-up
+/// would inherit the shrunken list and keep shrinking it. Normal deltas (up to
+/// a 25% drop) still save, so genuine delistings and dead-link repairs land.
+fn is_partial_save(apps_len: usize, previous_len: usize) -> bool {
+    previous_len >= 60 && apps_len * 4 < previous_len * 3
+}
+
 pub fn save(classes: &[ClassGroup], apps: &[App]) {
+    let previous = load();
+    if let Some(old) = &previous
+        && is_partial_save(apps.len(), old.apps.len())
+    {
+        crate::net::log(&format!(
+            "CATALOG save skipped: partial apps={} baseline={}",
+            apps.len(),
+            old.apps.len()
+        ));
+        return;
+    }
     let Some(p) = path() else { return };
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -152,5 +171,20 @@ mod tests {
             "时钟回拨导致的未来时间戳不可信"
         );
         assert!(!is_fresh(&CatalogCache::default(), t), "空缓存不可用");
+    }
+
+    #[test]
+    fn partial_save_is_rejected_but_normal_deltas_land() {
+        assert!(
+            is_partial_save(300, 1939),
+            "弱网只剩几百行时不能覆盖 1900 行基线"
+        );
+        assert!(
+            is_partial_save(650, 1200),
+            "一个源半缩水也要拦住，防止逐次退化"
+        );
+        assert!(!is_partial_save(1850, 1939), "正常小幅下架应落盘");
+        assert!(!is_partial_save(2100, 1939), "增长当然应落盘");
+        assert!(!is_partial_save(10, 50), "小目录不触发基线保护");
     }
 }

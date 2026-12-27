@@ -68,10 +68,20 @@ pub fn load_cache() -> Cache {
     let Some(p) = cache_path() else {
         return Cache::default();
     };
-    std::fs::read_to_string(p)
+    let mut c: Cache = std::fs::read_to_string(p)
         .ok()
         .and_then(|s| serde_json::from_str::<Cache>(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if crate::db::ready() {
+        let (ids, items) = crate::db::ignored_all();
+        if !ids.is_empty() {
+            c.ignored = ids;
+            c.ignored_items = items;
+        } else if !c.ignored.is_empty() {
+            let _ = crate::db::save_ignored(&c.ignored, &c.ignored_items);
+        }
+    }
+    c
 }
 
 pub fn save_cache(cache: &Cache) {
@@ -80,6 +90,11 @@ pub fn save_cache(cache: &Cache) {
     };
     if let Ok(s) = serde_json::to_string_pretty(cache) {
         let _ = crate::persist::atomic_write(&p, &s);
+    }
+    // Ignored updates are user state: keep them in state.db so a cache rebuild
+    // or a stale updates.json can never resurrect an ignored update.
+    if crate::db::ready() {
+        let _ = crate::db::save_ignored(&cache.ignored, &cache.ignored_items);
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "allstore"
-version = "1.0.9"
+version = "1.0.11"
 edition = "2024"
 description = "AllStore — a pure, lightweight native Windows app store client"
 authors = ["XINKEJU"]
@@ -13,6 +13,7 @@ winresource = "0.1"
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+rusqlite = { version = "0.32", features = ["bundled"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",

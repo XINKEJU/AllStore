@@ -12,6 +12,7 @@ mod catcache;
 mod choco;
 mod classify;
 mod contextmenu;
+mod db;
 mod downloads;
 mod fileicons;
 mod gfx;
@@ -139,6 +140,10 @@ fn migrate_legacy_data() {
 
 fn main() {
     migrate_legacy_data();
+    // Open both SQLite databases (and import legacy JSON once) before either
+    // the scheduled task or the GUI can read any cache. Failure is non-fatal:
+    // every caller falls back to the JSON path.
+    db::init();
     // The scheduled task's entry point. Must run before the single-instance
     // guard: when the window is already open this pass simply exits.
     if std::env::args_os().any(|a| a == "--check-updates") {

@@ -260,6 +260,14 @@ fn check_path() -> Option<PathBuf> {
 
 impl UrlCheck {
     pub fn load() -> Self {
+        if crate::db::ready() {
+            return Self {
+                checks: crate::db::url_checks_all()
+                    .into_iter()
+                    .map(|(url, (ok, ts))| (url, UrlVerdict { ok, ts }))
+                    .collect(),
+            };
+        }
         let Some(p) = check_path() else {
             return Self::default();
         };
@@ -282,6 +290,15 @@ impl UrlCheck {
     }
 
     pub fn save(&self) {
+        if crate::db::ready() {
+            let rows: Vec<(String, bool, u64)> = self
+                .checks
+                .iter()
+                .map(|(url, v)| (url.clone(), v.ok, v.ts))
+                .collect();
+            let _ = crate::db::save_url_checks(&rows, VERDICT_KEEP);
+            return;
+        }
         let Some(p) = check_path() else { return };
         let now = now_secs();
         let mut pruned = Self::default();
@@ -353,6 +370,14 @@ fn mirror_path() -> Option<PathBuf> {
 
 impl Mirrors {
     pub fn load() -> Self {
+        if crate::db::ready() {
+            return Self {
+                map: crate::db::mirrors_all()
+                    .into_iter()
+                    .map(|(name, (url, ts))| (name, Mirror { url, ts }))
+                    .collect(),
+            };
+        }
         let Some(p) = mirror_path() else {
             return Self::default();
         };
@@ -378,6 +403,15 @@ impl Mirrors {
     }
 
     pub fn save(&self) {
+        if crate::db::ready() {
+            let rows: Vec<(String, String, u64)> = self
+                .map
+                .iter()
+                .map(|(name, m)| (name.clone(), m.url.clone(), m.ts))
+                .collect();
+            let _ = crate::db::save_mirrors(&rows, MIRROR_TTL);
+            return;
+        }
         let Some(p) = mirror_path() else { return };
         let now = now_secs();
         let mut pruned = Mirrors::default();
@@ -646,13 +680,15 @@ fn restore_failed_sources(
     out.len() - before
 }
 
-/// A source that answers but returns a fraction of its usual row count is not
-/// healthy: Lenovo's "all categories" call alone yields 60 rows, and on a bad
-/// network the per-category calls can all time out behind it. Treating that
-/// as success would replace a 1200-row catalogue with a 60-row one and the
-/// update check would quietly miss everything outside the first page.
+/// A source that answers with noticeably fewer rows than its last good
+/// snapshot is not healthy: Lenovo's "all categories" call alone yields 60
+/// rows, and on a bad network the per-category calls can time out behind it.
+/// Treating that as success would replace a 1200-row catalogue with a 60-row
+/// one and quietly shrink the shelf on every weak connection. Keep the live
+/// rows in front (they carry the freshest versions) and top up from the
+/// snapshot behind them when fewer than 90% of the usual rows came back.
 fn source_is_thin(live: usize, snapshot: usize) -> bool {
-    snapshot >= 60 && live * 2 < snapshot
+    snapshot >= 60 && live * 10 < snapshot * 9
 }
 
 /// A source answered with far fewer rows than its last good snapshot: keep
@@ -1358,6 +1394,14 @@ fn gh_path() -> Option<PathBuf> {
 
 impl GhCache {
     fn load() -> Self {
+        if crate::db::ready() {
+            return Self {
+                items: crate::db::gh_all()
+                    .into_iter()
+                    .map(|(repo, (url, tag, ts))| (repo, GhResolved { url, tag, ts }))
+                    .collect(),
+            };
+        }
         let Some(p) = gh_path() else {
             return Self::default();
         };
@@ -1367,6 +1411,15 @@ impl GhCache {
             .unwrap_or_default()
     }
     fn save(&self) {
+        if crate::db::ready() {
+            let rows: Vec<(String, String, String, u64)> = self
+                .items
+                .iter()
+                .map(|(repo, e)| (repo.clone(), e.url.clone(), e.tag.clone(), e.ts))
+                .collect();
+            let _ = crate::db::save_gh(&rows);
+            return;
+        }
         let Some(p) = gh_path() else { return };
         if let Ok(s) = serde_json::to_string(self) {
             let _ = crate::persist::atomic_write(&p, &s);
@@ -1827,16 +1880,26 @@ mod tests {
         assert_eq!(live.len(), 71);
         assert_eq!(live[0].name, "联想00", "live rows stay in front");
         assert_eq!(live[1].name, "联想01");
-        // A healthy feed (40 of 70) is left alone: half of the baseline is
-        // tolerated, replacing it would be worse than trusting the live rows.
-        let mut healthy: Vec<App> = (0..40)
+        // A half-empty feed (40 of 70) is also topped up: a weak connection
+        // must not turn 1200 Lenovo rows into 650 and make that the new
+        // baseline. `dedup` later collapses the duplicated live/snapshot rows.
+        let mut partial: Vec<App> = (0..40)
             .map(|i| sourced(&format!("联想{i:02}"), LENOVO))
             .collect();
         assert_eq!(
-            restore_thin_sources(&mut healthy, &[("联想", 40)], Some(&cache)),
+            restore_thin_sources(&mut partial, &[("联想", 40)], Some(&cache)),
+            1
+        );
+        assert_eq!(crate::source::dedup(partial).len(), 71);
+        // A healthy feed (64 of 70, 91%) is left alone.
+        let mut healthy: Vec<App> = (0..64)
+            .map(|i| sourced(&format!("联想{i:02}"), LENOVO))
+            .collect();
+        assert_eq!(
+            restore_thin_sources(&mut healthy, &[("联想", 64)], Some(&cache)),
             0
         );
-        assert_eq!(healthy.len(), 40);
+        assert_eq!(healthy.len(), 64);
         // A source the snapshot barely knows is exempt: a genuinely small
         // feed must not get a big stale catalogue glued onto it.
         let mut small = vec![sourced("GitHubA", GITHUB)];

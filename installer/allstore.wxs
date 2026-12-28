@@ -25,8 +25,14 @@
     <SummaryInformation Description="AllStore — native Windows app store (per-user install)" />
 
     <!-- Upgrades replace older versions in place, keeping the download queue
-         and caches under %LOCALAPPDATA%\AllStore untouched. -->
+         and caches under %LOCALAPPDATA%\AllStore untouched.
+
+         AllowSameVersionUpgrades is what makes a rebuilt 1.1.1 reach the
+         machines that already run 1.1.1: each build gets its own ProductCode,
+         so without it the installer treats the copy on disk as up to date and
+         leaves the old binary in place. -->
     <MajorUpgrade DowngradeErrorMessage="已安装更新版本的 AllStore，安装程序将退出。"
+                  AllowSameVersionUpgrades="yes"
                   Schedule="afterInstallInitialize" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 

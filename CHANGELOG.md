@@ -6,6 +6,7 @@
 
 ## 1.1.1：界面文案去说明化、编译与 CI 告警清零、文档补充架构图与竞品对比
 
+- **修复单个来源刷新把整个目录清空（应用数量只剩一个源）**：Scoop / 微软商店 / Chocolatey 的后台货架刷新走 `prune_source_shelf`，该函数在替换本来源的行时把「来源不等于当前来源」的行一并删除，等于每次货架刷新都把合并目录重置成这一个源的内容。实际表现：Scoop 货架刷新完成后目录从 2861 款掉到 337 款（联想、腾讯、GitHub、微软商店全部消失），首页计数、来源标签与分类数同步出错。现在替换只作用于本来源的行：仍在新列表里的就地更新，新列表没有的行移除，其它来源的行原样保留（抽取为 `prune_rows` 并补单测）。实测修复前后同一路径的日志由 `SHELF replaced source=Scoop updated=327 added=10 removed=2222 total=337` 变为 `updated=337 added=0 removed=0 total=2861`，首页恢复 `2861 款应用` 与 `全部源 2861 / 联想 1139 / 腾讯 504 / GitHub 201 / 微软商店 680 / Scoop 337`。
 - **修复相似名称软件互相串扰（Notepad++ / Notepad-- / Notepad3）**：名称归一化此前丢弃了 `+`、`--`、`#` 等品牌符号，`Notepad++`、`Notepad--`、`Notepad3` 都折叠成 `notepad`，导致：目录去重把 GitHub 源的 Notepad++ 当重复项丢掉，搜索和列表里只剩 Notepad--；更新匹配又把本机已装的 Notepad++ 与本机 Notepad-- 交叉比较，在更新页留下一条永远消不掉的「Notepad++ 3.9.3 → 8.9.9.1」。现在：
   - `installed::normalize` 与 `source::normalise` 保留 `++`、`--`、`#`（单个 `-` 仍是分词符），三个产品各有独立键；
   - 名称前缀匹配要求版本号从词边界开始（`Notepad` 不再匹配 `Notepad3`），更新匹配与已安装状态改为「完全同名优先于宽松匹配」，再在同档内取最高版本；
@@ -18,7 +19,7 @@
   - 更新中心与我的软件：去掉「只在本机比对」「全程在本地完成」「点恢复重新提醒」等解释性尾巴，保留「尚未检查」「上次检查 5 分钟前」「N 项已忽略」「N 个已安装 · 全部为最新」等状态；列表与空态使用同一套业务措辞。
   - 状态栏同类简化（设置、应用详情、网络恢复等不再附带解释）；内置 GitHub 清单的 VS Code 描述改为「微软开源代码编辑器」。
 - **文档**：README 新增软件架构图（Mermaid：界面层、领域层、基础设施层、本机存储、外部来源）、分层模块表、关键数据流、本机数据目录说明、「架构现状评估」与「与同类软件对比」；CONTRIBUTING 更新为 `src/app/` 等现行目录结构与文档检查；IMPROVEMENT_ROADMAP 基线同步到 1.1.1。
-- 回归：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo doc --no-deps`（`-D warnings`）零告警；`cargo test` **268 通过 / 0 失败 / 25 忽略**（新增品牌符号区分、标签版本解析、相似名称更新匹配去重等单测）。
+- 回归：`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo doc --no-deps`（`-D warnings`）零告警；`cargo test` **269 通过 / 0 失败 / 25 忽略**（新增品牌符号区分、标签版本解析、相似名称更新匹配去重、单来源裁剪不影响其它来源等单测）。
 
 ## 1.1.0：240Hz 高刷滚动性能与 GitHub 签名直链下载修复
 

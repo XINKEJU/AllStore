@@ -825,3 +825,48 @@ fn motion_profiles_keep_duration_and_distance_in_the_same_order() {
     assert_eq!(reduced.glow, 0.0, "reduced motion has no travelling light");
     assert!(reduced.damping > soft.damping && soft.damping > lively.damping);
 }
+
+/// Pruning one shelf must not touch the rows of the other sources.
+///
+/// The catalogue is a union of feeds. An earlier version kept only the rows
+/// of the source being refreshed, so the moment the Scoop shelf finished,
+/// a 2500-app catalogue collapsed to Scoop's 337 rows and the source chips
+/// lost every other feed.
+#[test]
+fn pruning_one_source_keeps_the_other_sources() {
+    let row = |id: &str, name: &str, src: &str, version: &str| crate::model::App {
+        id: id.into(),
+        name: name.into(),
+        version: Some(version.into()),
+        source: Some(src.into()),
+        ..Default::default()
+    };
+    let mut rows = vec![
+        row("L1", "豆包", "联想", "2.40.20"),
+        row("T1", "微信", "腾讯", "3.9"),
+        row("scoop:7zip", "7-Zip", "Scoop", "19.00"),
+        row("scoop:gone", "旧包", "Scoop", "0.1"),
+    ];
+    // The refreshed Scoop list carries 7-Zip (new version) and dropped the
+    // package that disappeared from the bucket.
+    let keep = [row("scoop:7zip", "7-Zip", "Scoop", "26.06")];
+    let fresh: std::collections::HashMap<String, crate::model::App> =
+        keep.iter().cloned().map(|a| (a.id.clone(), a)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let (updated, removed) = super::catalog::prune_rows(&mut rows, "Scoop", &fresh, &mut seen);
+
+    assert_eq!(updated, 1, "the carried package is replaced in place");
+    assert_eq!(removed, 1, "the package the refresh dropped is removed");
+    let names: Vec<&str> = rows.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["豆包", "微信", "7-Zip"],
+        "other sources must survive, only the stale package leaves"
+    );
+    assert_eq!(
+        rows[2].version.as_deref(),
+        Some("26.06"),
+        "replaced in place"
+    );
+    assert!(seen.contains("scoop:7zip"), "the replaced id is reported");
+}

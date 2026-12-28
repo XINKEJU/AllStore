@@ -2,6 +2,43 @@
 
 use super::*;
 
+/// Replace the rows one source contributed with a re-verified list.
+///
+/// The catalogue is a union of shelves, so pruning one of them must leave the
+/// others untouched: keeping only the rows of `source` once turned a 2500-app
+/// catalogue into the 337 rows of a single source the moment one shelf
+/// finished refreshing.
+///
+/// Rows of `source` that the new list still carries are replaced in place;
+/// rows it dropped are removed. Rows of every other source stay. Returns the
+/// number of replaced rows and the number of removed ones.
+pub(super) fn prune_rows(
+    rows: &mut Vec<App>,
+    source: &str,
+    fresh: &HashMap<String, App>,
+    seen: &mut HashSet<String>,
+) -> (usize, usize) {
+    let before = rows.len();
+    let mut updated = 0usize;
+    rows.retain_mut(|a| {
+        if a.origin() != source {
+            return true;
+        }
+        match fresh.get(&a.id) {
+            Some(newer) => {
+                seen.insert(a.id.clone());
+                updated += 1;
+                *a = newer.clone();
+                true
+            }
+            // The refreshed list no longer carries this package, so it leaves
+            // the page instead of lingering as a stale card.
+            None => false,
+        }
+    });
+    (updated, before - rows.len())
+}
+
 impl AppState {
     /// Logos are fetched for what is on screen, and nothing else.
     ///
@@ -293,26 +330,14 @@ impl AppState {
         let fresh: HashMap<String, App> = keep.iter().cloned().map(|a| (a.id.clone(), a)).collect();
         let before = self.home.len();
         let mut seen = HashSet::new();
-        let mut updated = 0usize;
-        let replace = |a: &mut App| {
-            if a.origin() == source
-                && let Some(newer) = fresh.get(&a.id)
-            {
-                seen.insert(a.id.clone());
-                updated += 1;
-                *a = newer.clone();
-            }
-            a.origin() == source
-        };
-        self.home.retain_mut(replace);
-        self.update_catalog.retain_mut(|a| {
-            if a.origin() == source
-                && let Some(newer) = fresh.get(&a.id)
-            {
-                *a = newer.clone();
-            }
-            a.origin() == source || seen.contains(&a.id)
-        });
+        let (updated, _) = prune_rows(&mut self.home, source, &fresh, &mut seen);
+        {
+            // The update catalogue follows the same rule, but it must not
+            // claim the ids it just handled: those still count as "missing"
+            // for the page below.
+            let mut cat_seen = HashSet::new();
+            prune_rows(&mut self.update_catalog, source, &fresh, &mut cat_seen);
+        }
         // Rows absent from the old shelf are new; do not append them twice to
         // the update catalogue if the caller already merged them.
         let home_names: HashSet<String> = self

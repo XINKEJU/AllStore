@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
+use windows::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Networking::WinInet::InternetGetConnectedState;
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCSTR, PCWSTR, PWSTR};
 
 use crate::failure::{Failure, FailureKind};
 use crate::model::{self, App, BASE, CH, ClassGroup, Detail};
@@ -375,15 +376,54 @@ fn split_url(url: &str) -> Result<UrlParts, String> {
     })
 }
 
+/// WinHTTP decodes response headers with the system ANSI codepage (`CP_ACP`).
+/// Some CDNs write raw UTF-8 bytes into `Location` without percent encoding —
+/// e.g. `联想` is `E8 81 94 E6 83 B3`, which WinHTTP on a zh-CN machine turns
+/// into `鑱旀兂`. Sending that Unicode string back as a URL re-encodes it as
+/// UTF-8 and the CDN answers 404 ("下载地址已失效"). Recover the original
+/// bytes via `CP_ACP` and percent-encode them instead.
+fn repair_header_location(raw: &str) -> String {
+    if raw.is_ascii() {
+        return raw.to_string();
+    }
+    let mut wide: Vec<u16> = raw.encode_utf16().collect();
+    wide.push(0);
+    let len = unsafe { WideCharToMultiByte(CP_ACP, 0, &wide, None, PCSTR::null(), None) };
+    if len <= 1 {
+        return raw.to_string();
+    }
+    let mut bytes = vec![0u8; len as usize];
+    let n = unsafe { WideCharToMultiByte(CP_ACP, 0, &wide, Some(&mut bytes), PCSTR::null(), None) };
+    if n <= 1 {
+        return raw.to_string();
+    }
+    bytes.truncate((n - 1) as usize); // drop the NUL terminator
+    // Only rewrite when the recovered bytes are valid UTF-8; genuine Unicode
+    // characters in a Location header encode back to GBK and fail this check.
+    if std::str::from_utf8(&bytes).is_err() || !bytes.iter().any(|b| *b >= 0x80) {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    for b in bytes {
+        if b.is_ascii() {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// Turn a Location header into an absolute URL, including protocol-relative,
 /// root-relative and path-relative forms.
 fn resolve_location(base: &str, loc: &str) -> String {
-    let loc = loc.trim();
+    let loc = repair_header_location(loc.trim());
     if loc.starts_with("http://") || loc.starts_with("https://") {
-        return loc.to_string();
+        return loc;
     }
     let Some(scheme_end) = base.find("://").map(|i| i + 3) else {
-        return loc.to_string();
+        return loc;
     };
     let authority_end = base[scheme_end..]
         .find('/')
@@ -1453,6 +1493,44 @@ pub fn fetch_binary_stream_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirect_location_recovers_unencoded_utf8_from_acp_header() {
+        use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+
+        // What the CDN actually sends in `Location`: raw UTF-8 for "联想".
+        let raw_utf8 = b"\xe8\x81\x94\xe6\x83\xb3";
+        // WinHTTP decodes headers with CP_ACP, producing "鑱旀兂" on zh-CN.
+        let wide_len = unsafe {
+            MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), raw_utf8, None)
+        };
+        let mut wide = vec![0u16; wide_len as usize];
+        let n = unsafe {
+            MultiByteToWideChar(
+                CP_ACP,
+                MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                raw_utf8,
+                Some(&mut wide),
+            )
+        };
+        assert_eq!(n as usize, wide.len());
+        let mangled = String::from_utf16_lossy(&wide);
+        assert_ne!(mangled, "联想");
+
+        let loc = format!("http://cdn.example.com/ima-2.7.1_{mangled}5550.exe");
+        assert_eq!(
+            resolve_location("https://pc-store.lenovomm.cn/dlservice/download", &loc),
+            "http://cdn.example.com/ima-2.7.1_%E8%81%94%E6%83%B35550.exe"
+        );
+        // Already-encoded and plain ASCII locations stay untouched.
+        assert_eq!(
+            resolve_location(
+                "https://pc-store.lenovomm.cn/dlservice/download",
+                "http://cdn.example.com/ima-2.7.1_%E8%81%94%E6%83%B35550.exe"
+            ),
+            "http://cdn.example.com/ima-2.7.1_%E8%81%94%E6%83%B35550.exe"
+        );
+    }
 
     #[test]
     fn resolves_redirect_locations() {

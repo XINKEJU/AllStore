@@ -9,7 +9,8 @@
 - **联想目录不再截断**：分类接口单页上限约 300，原先每个分类只取 `limit=60` 且只遍历「软件」组，目录仅 1139 款。现在按 `count` 分页拉全「软件」「游戏」两组，目录增至 5384 款、合并目录 6639 款。
 - **厂商前缀与版本尾缀匹配**：`installed::matches_normalized` 保守支持 `PremiumSoft Navicat Premium 17.3` 匹配目录 `Navicat Premium 17`；联网实测曾出现 `UB Store` 误匹配 `GitHub-Store`，补词首边界后消除，并补单测防止 Notepad++/Notepad--、Git/GitHub 等串台。
 - **已装软件按名称补查**：合并目录中找不到对应条目的已装软件，按名称（最多 24 个、短名优先、串行限速）查询联想公开搜索接口，把精确匹配的行补入更新比对目录；搜索行的版本从 `bizInfo` 提取。覆盖 `UU远程` 这类只在搜索接口上架、不在任何分类列表中的应用。隐私说明同步更新：仅发送未覆盖软件的名称，不发送路径、版本号、设备标识或完整清单，关闭联想来源即停用。
-- 回归：`cargo fmt --check`、`cargo clippy --all-targets --locked -D warnings`、`cargo test` **272 通过 / 0 失败 / 25 忽略**；联网实测与联想商店当前待升级列表一致（Navicat Premium 17、ima、爱思助手）。
+- **修复文件名含中文的下载链接 404**：联想下载接口的 302 `Location` 直接写入未编码的 UTF-8 中文（如 `ima - 腾讯 AI 工作台` 的 `…_联想5550.exe`），WinHTTP 按系统 ANSI 代码页解码响应头，在中文系统上把 `联想` 误读成 `鑱旀兂`，再按 UTF-8 发回 CDN 就变成双重编码，返回 404 并提示「下载地址已失效，请重新获取」。现在 `net::resolve_location` 用 `CP_ACP` 把跳转地址还原为原始字节并百分号编码，实测 ima 安装包恢复 225,962,544 字节正常下载。
+- 回归：`cargo fmt --check`、`cargo clippy --all-targets --locked -D warnings`、`cargo doc --no-deps`（`-D warnings`）、`cargo test` **273 通过 / 0 失败 / 25 忽略**；联网实测与联想商店当前待升级列表一致（Navicat Premium 17、ima、爱思助手）。
 
 ## 1.1.1：界面文案去说明化、编译与 CI 告警清零、文档补充架构图与竞品对比
 

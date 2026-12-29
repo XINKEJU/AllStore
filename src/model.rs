@@ -250,6 +250,19 @@ pub fn parse_apps(data: &serde_json::Value) -> Vec<App> {
             Some(serde_json::Value::String(s)) => Some(s == "1" || s.eq_ignore_ascii_case("true")),
             _ => None,
         };
+        // Search rows carry the version inside a JSON-encoded `bizInfo`
+        // string instead of a top-level `version`. Category rows already have
+        // a top-level version, so this is a fallback that only helps search.
+        let biz_version = || {
+            o.get("bizInfo")
+                .and_then(|v| v.as_str())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|b| {
+                    b.get("version")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+        };
         let a = App {
             id: text("softID").unwrap_or_default(),
             name: text("softName").unwrap_or_default(),
@@ -257,7 +270,8 @@ pub fn parse_apps(data: &serde_json::Value) -> Vec<App> {
             version: text("version")
                 .or_else(|| text("softVersion"))
                 .or_else(|| text("versionName"))
-                .or_else(|| text("appVersion")),
+                .or_else(|| text("appVersion"))
+                .or_else(biz_version),
             size: text("installFileSize"),
             downloads: text("downloadCount"),
             score: o.get("score").cloned(),
@@ -399,6 +413,21 @@ mod tests {
         assert!(text.contains("换行 A & B"), "entities not decoded: {text}");
         assert_eq!(html_to_text("  "), "");
         assert_eq!(html_to_text("纯文本"), "纯文本");
+    }
+
+    #[test]
+    fn search_row_version_comes_from_biz_info() {
+        let v = serde_json::json!({
+            "apps": [{
+                "softID": "L117525",
+                "softName": "UU远程",
+                "bizInfo": "{\"bizType\":\"pcstore_search\",\"version\":\"4.50.0.6652\",\"isAdvert\":\"0\"}"
+            }]
+        });
+        let rows = parse_apps(&v);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "L117525");
+        assert_eq!(rows[0].version.as_deref(), Some("4.50.0.6652"));
     }
 
     #[test]

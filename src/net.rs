@@ -1208,19 +1208,39 @@ pub fn classes(token: &str) -> Result<Vec<ClassGroup>, String> {
 }
 
 pub fn class_apps(token: &str, code: &str, class_id: &str, limit: u32) -> Result<Vec<App>, String> {
+    class_apps_page(token, code, class_id, limit, 0).map(|(apps, _)| apps)
+}
+
+/// One page of a category, plus the category's advertised total (`count`).
+/// The API caps `limit` around 300 and ignores larger values, so callers that
+/// need the whole category must walk `skip` until `count` is reached.
+pub fn class_apps_page(
+    token: &str,
+    code: &str,
+    class_id: &str,
+    limit: u32,
+    skip: u32,
+) -> Result<(Vec<App>, u32), String> {
     let path = format!(
-        "/appstorecontents/class/class_apps_list?code={}&id={}&skip=0&limit={}&refresh=true",
-        code, class_id, limit
+        "/appstorecontents/class/class_apps_list?code={}&id={}&skip={}&limit={}&refresh=true",
+        code, class_id, skip, limit
     );
     let v = get(token, &path)?;
+    let count = v
+        .get("count")
+        .and_then(|c| c.as_u64())
+        .map(|c| c.min(u32::MAX as u64) as u32)
+        .unwrap_or(0);
     let out = model::parse_apps(&v);
     log(&format!(
-        "APPS class={} id={} count={}",
+        "APPS class={} id={} skip={} total={} rows={}",
         code,
         class_id,
+        skip,
+        count,
         out.len()
     ));
-    Ok(out)
+    Ok((out, count))
 }
 
 pub fn search(token: &str, keyword: &str) -> Result<Vec<App>, String> {

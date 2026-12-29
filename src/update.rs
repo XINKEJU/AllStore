@@ -1,8 +1,11 @@
-//! Update detection without leaking the local software inventory.
+//! Update detection against the store catalog.
 //!
-//! The store catalog is fetched through the already-whitelisted endpoints,
-//! then matched against the registry inventory entirely on this machine.
-//! No local application name is ever sent to the server.
+//! The catalog is fetched through the already-whitelisted endpoints and
+//! matched against the registry inventory on this machine. Some Lenovo apps
+//! appear in search but not in any category shelf, so installed names that
+//! no catalog row covers are looked up by name on Lenovo's public search
+//! endpoint (see [`crate::sources::lenovo::supplement`]); nothing else from
+//! the local inventory leaves the machine.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -157,8 +160,18 @@ pub fn check(
     token: &str,
     progress: &mut (dyn FnMut(usize, usize) + Send),
 ) -> Result<CheckResult, String> {
-    let catalog = catalog(token, progress)?;
+    let mut catalog = catalog(token, progress)?;
     let local = installed::scan_cached();
+    let lenovo_on = !crate::source::load_settings()
+        .disabled
+        .iter()
+        .any(|d| d == crate::source::LENOVO);
+    if lenovo_on {
+        let extra = crate::sources::lenovo::supplement(token, &catalog, &local);
+        if !extra.is_empty() {
+            catalog.extend(extra);
+        }
+    }
     Ok(CheckResult {
         items: match_updates(&catalog, &local),
         catalog,

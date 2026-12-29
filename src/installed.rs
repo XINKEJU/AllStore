@@ -408,6 +408,29 @@ pub fn matches_normalized(a: &str, b: &str) -> bool {
         let rest = rest.trim_start();
         return !rest.is_empty() && rest.starts_with(|c: char| c.is_ascii_digit());
     }
+    // Uninstall keys frequently carry a vendor prefix plus a minor-version
+    // tail ("PremiumSoft Navicat Premium 17.3" vs "Navicat Premium 17").
+    // Allow `short` as a whole-word span only when the prefix is a single
+    // vendor word and the tail is purely numeric, so lookalikes such as
+    // "Navicat Premium Lite 17.3" or "Google Chrome Canary" stay excluded.
+    if short.contains(' ')
+        && short.len() >= 8
+        && let Some(pos) = long.find(short)
+        && (pos == 0 || long.as_bytes()[pos - 1] == b' ')
+    {
+        let before = long[..pos].trim_end();
+        let after = &long[pos + short.len()..];
+        let prefix_ok = before.is_empty()
+            || (!before.contains(' ') && before.chars().all(|c| c.is_alphanumeric()));
+        let suffix_ok = after.is_empty()
+            || (after.starts_with(' ')
+                && after
+                    .split_whitespace()
+                    .all(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())));
+        if prefix_ok && suffix_ok {
+            return true;
+        }
+    }
     false
 }
 
@@ -788,6 +811,32 @@ mod tests {
         assert!(name_matches("QQ音乐", "QQ音乐 官方版"));
         assert!(!name_matches("微信", "支付宝"));
         assert!(!name_matches("A", "A B C D"));
+    }
+
+    #[test]
+    fn vendor_prefix_and_version_tail_match_without_lookalike_collisions() {
+        // Uninstall keys from Inno/vendors often prepend the company name and
+        // append a minor version; the catalogue uses the plain product title.
+        assert!(name_matches(
+            "Navicat Premium 17",
+            "PremiumSoft Navicat Premium 17.3"
+        ));
+        assert!(name_matches(
+            "Visual Studio Code",
+            "Microsoft Visual Studio Code"
+        ));
+        // Channel/edition siblings must never be folded into the same product.
+        assert!(!name_matches(
+            "Navicat Premium 17",
+            "PremiumSoft Navicat Premium Lite 17.3"
+        ));
+        assert!(!name_matches("Notepad++", "Notepad--"));
+        assert!(!name_matches("Notepad", "Notepad++"));
+        assert!(!name_matches("Notepad", "Notepad3"));
+        assert!(!name_matches("Git", "GitHub 1.0"));
+        assert!(!name_matches("Google Chrome", "Google Chrome Canary"));
+        assert!(!name_matches("UB Store", "GitHub-Store"));
+        assert!(!name_matches("夸克", "夸克网盘"));
     }
 
     #[test]

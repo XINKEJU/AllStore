@@ -4,6 +4,13 @@
 
 当前版本：**1.1.1**
 
+## 1.1.1 补丁：联想目录全量分页、名称匹配与已装软件补查
+
+- **联想目录不再截断**：分类接口单页上限约 300，原先每个分类只取 `limit=60` 且只遍历「软件」组，目录仅 1139 款。现在按 `count` 分页拉全「软件」「游戏」两组，目录增至 5384 款、合并目录 6639 款。
+- **厂商前缀与版本尾缀匹配**：`installed::matches_normalized` 保守支持 `PremiumSoft Navicat Premium 17.3` 匹配目录 `Navicat Premium 17`；联网实测曾出现 `UB Store` 误匹配 `GitHub-Store`，补词首边界后消除，并补单测防止 Notepad++/Notepad--、Git/GitHub 等串台。
+- **已装软件按名称补查**：合并目录中找不到对应条目的已装软件，按名称（最多 24 个、短名优先、串行限速）查询联想公开搜索接口，把精确匹配的行补入更新比对目录；搜索行的版本从 `bizInfo` 提取。覆盖 `UU远程` 这类只在搜索接口上架、不在任何分类列表中的应用。隐私说明同步更新：仅发送未覆盖软件的名称，不发送路径、版本号、设备标识或完整清单，关闭联想来源即停用。
+- 回归：`cargo fmt --check`、`cargo clippy --all-targets --locked -D warnings`、`cargo test` **272 通过 / 0 失败 / 25 忽略**；联网实测与联想商店当前待升级列表一致（Navicat Premium 17、ima、爱思助手）。
+
 ## 1.1.1：界面文案去说明化、编译与 CI 告警清零、文档补充架构图与竞品对比
 
 - **修复同版本安装包不替换旧程序（重装 1.1.1 装不上修复）**：每次打包都会生成新的 ProductCode，而 `MajorUpgrade` 默认不处理同版本升级，于是安装器判定磁盘上的 `allstore.exe`「已是最新」——`InstallFiles` 返回成功，却根本没有复制新文件，`InstallFiles` 之后 exe 的时间戳与哈希原封不动，线上已装 1.1.1 的用户会一直跑着旧程序。现在 `MajorUpgrade` 打开 `AllowSameVersionUpgrades`，同版本新包会先移除旧版再安装新文件。实测：`msiexec /i` 后已装 exe 的 MD5 由旧值 `105EF156…` 变为与 `target/release/allstore.exe` 一致的 `7826332B…`。
